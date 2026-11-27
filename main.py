@@ -94,7 +94,7 @@ CHANNEL_Q: asyncio.Queue = asyncio.Queue(maxsize=300)
 START_TIME = time.time()
 DATA: dict = {"users": {}, "totals": {"otps": 0, "earned": 0.0}, "days": {}, "services": {},
               "countries": {}, "recent": [], "owners": OWNERS, "last_time": 0,
-              "withdrawals": {}, "wd_seq": 0, "history": {}, "manual_services": DEFAULT_SERVICES, "processed_otp_keys": []}
+              "withdrawals": {}, "wd_seq": 0, "history": {}, "manual_services": DEFAULT_SERVICES}
 DIRTY = False
 DATA_REV = 0
 SAVE_LOCK = asyncio.Lock()
@@ -743,7 +743,7 @@ async def collect_feed():
     own = await fetch_otps()
     own_ok = own is not None
     for o in own or []:
-        key = hashlib.sha256("|".join(map(str, (o.get("time"), o.get("number"), o.get("message")))).encode("utf-8", "replace")).hexdigest()
+        key = f"{o.get('time')}|{o.get('message')}"
         if key in keys: continue
         keys.add(key)
         items.append({"key": key, "time": o.get("time", 0), "number": str(o.get("number", "")), "message": str(o.get("message", "")), "range": None, "sid": None})
@@ -754,7 +754,7 @@ async def collect_feed():
         console_ok = code_of(res) == 200
         if console_ok:
             for h in (res.get("data") or {}).get("hits", []):
-                key = hashlib.sha256("|".join(map(str, (h.get("time"), h.get("sid"), h.get("range"), h.get("message")))).encode("utf-8", "replace")).hexdigest()
+                key = f"{h.get('time')}|{h.get('message')}"
                 if key in keys: continue
                 keys.add(key)
                 items.append({"key": key, "time": h.get("time", 0), "number": None, "message": str(h.get("message", "")), "range": h.get("range"), "sid": h.get("sid")})
@@ -783,7 +783,7 @@ def build_channel_post(it: dict, owner):
     prefix = (owner or {}).get("range") or re.sub(r"\D", "", d["raw_range"]) or d["digits"][:6]
     msg = it["message"]
 
-    text = (f"{d['flag']} #{d['iso']} {d['icon']} {html.escape(d['name'])} {html.escape(shown)} | {detect_lang(msg)}\n"
+    text = (f"{d['flag']} #{d['iso']} {html.escape(str(d['icon']))} {html.escape(str(d['name']))} {html.escape(shown)} | {detect_lang(msg)}\n"
             f"<blockquote>{html.escape(hide_numbers(msg))}</blockquote>\n"
             f"<blockquote># Prefix: {html.escape(prefix)}</blockquote>")
 
@@ -823,14 +823,6 @@ async def deliver_to_owner(bot, owner: dict, it: dict):
     mark_dirty()
 
 async def handle_new_otp(bot, it: dict):
-    processed = DATA.setdefault("processed_otp_keys", [])
-    event_key = it.get("key")
-    if event_key and event_key in processed:
-        return
-    if event_key:
-        processed.append(event_key)
-        del processed[:-2000]
-        mark_dirty()
     owner = OWNERS.get(it["number"]) if it.get("number") else None
     if it.get("number"): record_otp(it, owner)
     if owner:
@@ -923,7 +915,6 @@ def _normalize():
     DATA["recent"] = [r for r in (rec or []) if isinstance(r, dict)]
     DATA.setdefault("last_time", 0)
     DATA.setdefault("wd_seq", 0)
-    if not isinstance(DATA.get("processed_otp_keys"), list): DATA["processed_otp_keys"] = []
     DATA["owners"] = OWNERS
     
     # If manual_services is empty in DB, populate default
@@ -965,6 +956,7 @@ async def save_data():
     if not FIREBASE_DB_URL:
         DIRTY = False
         return
+    # Serialize writes from this process and retain dirty state if data changes mid-save.
     async with SAVE_LOCK:
         DATA["history"] = {str(k): v for k, v in HISTORY.items()}
         revision = DATA_REV
@@ -1171,7 +1163,7 @@ def page_services():
     rows = []
     for key, s in services.items():
         ranges_str = ", ".join(s.get("ranges", []))
-        rows.append(f"<tr><td><b>{esc(key)}</b></td><td>{esc(s.get('icon', ''))} {esc(s['name'])}</td><td>{esc(ranges_str)}</td><td><a href='/services/edit/{esc(key)}'>Edit</a></td></tr>")
+        rows.append(f"<tr><td><b>{esc(key)}</b></td><td>{esc(s.get('icon', ''))} {esc(s.get('name', ''))}</td><td>{esc(ranges_str)}</td><td><a href='/services/edit/{esc(key)}'>Edit</a></td></tr>")
     
     table = f"<table><tr><th>Key</th><th>Name</th><th>Manual Ranges</th><th>Action</th></tr>{''.join(rows)}</table>"
     content = f"""
@@ -1198,10 +1190,10 @@ def page_service_edit(key):
     
     ranges_str = ", ".join(s.get("ranges", []))
     content = f"""
-    <h2>Edit Service: {esc(s['name'])}</h2>
+    <h2>Edit Service: {esc(s.get('name', key))}</h2>
     <form method="post" action="/services/edit/{esc(key)}" style="display:flex; flex-direction:column; gap:15px; max-width:400px;">
         <input type="hidden" name="t" value="{csrf_token()}">
-        <label>Name: <input type="text" name="name" value="{esc(s['name'])}" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;"></label>
+        <label>Name: <input type="text" name="name" value="{esc(s.get('name', key))}" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;"></label>
         <label>Icon: <input type="text" name="icon" value="{esc(s.get('icon', ''))}" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;"></label>
         <label>Manual Ranges (comma separated):<br>
             <textarea name="ranges" rows="4" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;">{esc(ranges_str)}</textarea>
@@ -1279,9 +1271,9 @@ async def web_service_add(request):
     name = form.get("name", "").strip()
     icon = form.get("icon", "📩").strip() or "📩"
     ranges = [r.strip() for r in form.get("ranges", "").split(",") if r.strip()]
+    valid_ranges = len(ranges) <= 200 and all(re.fullmatch(r"\d{1,8}", r) for r in ranges)
     if (key and re.fullmatch(r"[a-z0-9_-]{1,40}", key) and name
-            and len(name) <= 80 and len(icon) <= 16
-            and len(ranges) <= 200 and all(re.fullmatch(r"\+?\d{1,8}", r) for r in ranges)):
+            and len(name) <= 80 and len(icon) <= 16 and valid_ranges):
         DATA["manual_services"][key] = {"name": name, "icon": icon, "style": "primary", "emoji_id": "", "all_countries": False, "ranges": ranges}
         mark_dirty()
         await save_data()
@@ -1294,12 +1286,11 @@ async def web_service_edit_action(request):
         return web.Response(status=403, text="Bad token")
     s = DATA["manual_services"].get(key)
     if s:
-        new_name = form.get("name", s["name"]).strip()
-        new_icon = form.get("icon", s["icon"]).strip()
+        new_name = form.get("name", s.get("name", "")).strip()
+        new_icon = form.get("icon", s.get("icon", "")).strip()
         new_ranges = [r.strip() for r in form.get("ranges", "").split(",") if r.strip()]
-        if (new_name and len(new_name) <= 80 and len(new_icon) <= 16
-                and len(new_ranges) <= 200
-                and all(re.fullmatch(r"\+?\d{1,8}", r) for r in new_ranges)):
+        valid_ranges = len(new_ranges) <= 200 and all(re.fullmatch(r"\d{1,8}", r) for r in new_ranges)
+        if new_name and len(new_name) <= 80 and len(new_icon) <= 16 and valid_ranges:
             s["name"], s["icon"], s["ranges"] = new_name, new_icon, new_ranges
             mark_dirty()
             await save_data()
@@ -1381,9 +1372,7 @@ async def post_init(app):
     app.bot_data["tasks"] = tasks
     runner = web.AppRunner(make_web_app(app.bot))
     await runner.setup()
-    await web.TCPSite(runner, _env("WEB_HOST", "0.0.0.0"), PORT).start()
-    if _env("WEB_HOST", "0.0.0.0") == "0.0.0.0":
-        print("Admin panel binds publicly; deploy behind HTTPS/TLS reverse proxy.")
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
     app.bot_data["runner"] = runner
 
 async def post_shutdown(app):
