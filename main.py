@@ -5,7 +5,7 @@ Flow:
   /start -> channel join gate -> "I've Joined - Verify" -> bottom menu opens
   Get Number -> service -> country -> 3 numbers (tap to copy) -> OTP arrives in the user's inbox
   Every OTP is also posted to the OTP channel (number partly hidden).
-  Users earn per OTP and can withdraw (Binance BEP20); the admin pays from the web panel.
+  Users earn per OTP and can withdraw (BSC (BEP20)); the admin pays from the web panel.
   Data is stored in Firebase Realtime Database.
 
 Setup:
@@ -33,6 +33,10 @@ from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
+# --- Google service account for Firebase auth ---
+from google.oauth2 import service_account
+from google.auth.transport.requests import Request as GoogleRequest
+
 # ======================================================================
 # CONFIG: set these as environment variables on Render (defaults = placeholders)
 # ======================================================================
@@ -47,7 +51,10 @@ API_KEY = _env("API_KEY", "PASTE_API_KEY_HERE")
 
 # --- Firebase Realtime Database (empty URL = memory only, nothing saved) ---
 FIREBASE_DB_URL = _env("FIREBASE_DB_URL", "")   # https://your-project-default-rtdb.firebaseio.com
-FIREBASE_SECRET = _env("FIREBASE_SECRET", "")   # database secret
+# FIREBASE_SECRET: Service Account JSON string (or a file path).
+# Paste the whole JSON from Firebase Console -> Project settings -> Service accounts
+# -> Generate new private key, as a single env variable value.
+FIREBASE_SECRET = _env("FIREBASE_SECRET", "")
 FIREBASE_PATH = _env("FIREBASE_PATH", "botdata")
 
 # --- admin panel (web) ---
@@ -108,13 +115,13 @@ MAX_COUNTRIES = 60
 # ----- state -----
 VERIFIED: dict[int, float] = {}
 OWNERS: dict[str, dict] = {}        # number -> {chat_id, svc, range, ts}   (saved)
-HISTORY: dict[int, list] = {}       # chat_id -> recent OTPs                (memory only)
+HISTORY: dict[int, list] = {}       # chat_id -> recent OTPs                (now saved)
 CHANNEL_Q: asyncio.Queue = asyncio.Queue(maxsize=300)
 
 START_TIME = time.time()
 DATA: dict = {"users": {}, "totals": {"otps": 0, "earned": 0.0}, "days": {}, "services": {},
               "countries": {}, "recent": [], "owners": OWNERS, "last_time": 0,
-              "withdrawals": {}, "wd_seq": 0}
+              "withdrawals": {}, "wd_seq": 0, "history": {}}
 DIRTY = False
 
 # ----------------------------------------------------------------------
@@ -337,15 +344,17 @@ STR = {
         "console_title": "📡 Live console (last 15 min)",
         "console_empty": "Console is empty (no hits in the last 15 minutes).",
         "unsupported": "This service/range is not supported here.",
-        "history_head": "👤 My History\n💰 Balance: ${bal} · Total earned: ${tot} · OTPs: {n}\n\n",
+        "history_head": ("👤 My History\n━━━━━━━━━━━━━━━━━━━━\n🆔 User ID: {id}\n👤 Name: {name}\n"
+                     "📨 OTPs received: {n}\n💰 Balance: ${bal}\n👛 Wallet: {wallet}\n"
+                     "━━━━━━━━━━━━━━━━━━━━\n\n"),
         "history_none": "No recent OTPs.",
         "lang_title": "🌐 Select your language / ভাষা বাছুন:",
         "lang_set": "✅ Language set to English.",
-        "wd_head": ("💳 Withdraw\n\n💰 Balance: ${bal}\n🏦 Network: Binance BEP20\n"
+        "wd_head": ("💳 Withdraw\n\n💰 Balance: ${bal}\n🏦 Network: BSC (BEP20)\n"
                     "📉 Minimum: ${min}"),
         "wd_low": "\n\n❌ You need at least ${min} to withdraw.",
         "wd_btn_start": "💳 Withdraw Now",
-        "wd_ask": "👛 Send your Binance BEP20 wallet address (starts with 0x):",
+        "wd_ask": "👛 Send your BSC (BEP20) wallet address (starts with 0x):",
         "wd_bad": "❌ Invalid address. It must start with 0x and be 42 characters long. Send it again:",
         "wd_confirm": ("Please confirm your withdrawal:\n\n💵 Amount: ${amt}\n"
                        "🏦 Network: BEP20\n👛 Wallet: {addr}"),
@@ -358,10 +367,20 @@ STR = {
         "help": ("🆘 Help & Support\n━━━━━━━━━━━━━━━━━━━━\n\n"
                  "Facing any problem? Our admin is ready to help you.\n\n"
                  "👤 Admin: {admin}\n\n"
+                 "💳 Add your wallet: /addwallet\n\n"
                  "📩 Tap the button below and send your message.\n"
                  "⏱ We reply as soon as possible.\n\n━━━━━━━━━━━━━━━━━━━━"),
         "help_none": "🆘 Help\n\nAdmin contact is not set yet.",
         "btn_contact": "💬 Contact Admin", "error": "Error: {msg}",
+        "wallet_none": "Not added",
+        "wallet_ask": "👛 Send your BSC (BEP20) wallet address (starts with 0x):",
+        "wallet_bad": "❌ Invalid address. It must start with 0x and be 42 characters long. Send it again:",
+        "wallet_confirm": ("Please check your wallet address:\\n\\n👛 {addr}\\n"
+                           "🏦 Network: BSC (BEP20)\\n\\nIs it correct?"),
+        "wallet_added": "✅ Wallet added!\\n👛 {addr}",
+        "wallet_cancelled": "Cancelled. Type /addwallet to add a wallet.",
+        "wd_wallet_line": "\\n👛 Wallet: {addr}",
+        "wd_no_wallet": "\\n👛 Wallet: not added\\n\\n❌ Add your BSC (BEP20) wallet first: /addwallet",
     },
     "bn": {
         "btn_number": "⚡ নম্বর নিন", "btn_withdraw": "💳 উইথড্র", "btn_history": "👤 আমার হিস্ট্রি",
@@ -388,15 +407,17 @@ STR = {
         "console_title": "📡 লাইভ কনসোল (শেষ ১৫ মিনিট)",
         "console_empty": "কনসোল খালি (গত ১৫ মিনিটে কোনো হিট নেই)।",
         "unsupported": "এই সার্ভিস বা রেঞ্জ এখানে সাপোর্ট করে না।",
-        "history_head": "👤 আমার হিস্ট্রি\n💰 ব্যালেন্স: ${bal} · মোট আয়: ${tot} · OTP: {n}\n\n",
+        "history_head": ("👤 আমার হিস্ট্রি\n━━━━━━━━━━━━━━━━━━━━\n🆔 ইউজার আইডি: {id}\n👤 নাম: {name}\n"
+                     "📨 পাওয়া OTP: {n}\n💰 ব্যালেন্স: ${bal}\n👛 ওয়ালেট: {wallet}\n"
+                     "━━━━━━━━━━━━━━━━━━━━\n\n"),
         "history_none": "সাম্প্রতিক কোনো OTP নেই।",
         "lang_title": "🌐 আপনার ভাষা বাছুন / Select your language:",
         "lang_set": "✅ ভাষা বাংলা করা হয়েছে।",
-        "wd_head": ("💳 উইথড্র\n\n💰 ব্যালেন্স: ${bal}\n🏦 নেটওয়ার্ক: Binance BEP20\n"
+        "wd_head": ("💳 উইথড্র\n\n💰 ব্যালেন্স: ${bal}\n🏦 নেটওয়ার্ক: BSC (BEP20)\n"
                     "📉 সর্বনিম্ন: ${min}"),
         "wd_low": "\n\n❌ উইথড্র করতে অন্তত ${min} লাগবে।",
         "wd_btn_start": "💳 এখনই উইথড্র করুন",
-        "wd_ask": "👛 আপনার Binance BEP20 ওয়ালেট অ্যাড্রেস পাঠান (0x দিয়ে শুরু):",
+        "wd_ask": "👛 আপনার BSC (BEP20) ওয়ালেট অ্যাড্রেস পাঠান (0x দিয়ে শুরু):",
         "wd_bad": "❌ অ্যাড্রেস ঠিক নয়। এটা 0x দিয়ে শুরু আর ৪২ অক্ষরের হতে হবে। আবার পাঠান:",
         "wd_confirm": ("উইথড্র কনফার্ম করুন:\n\n💵 পরিমাণ: ${amt}\n"
                        "🏦 নেটওয়ার্ক: BEP20\n👛 ওয়ালেট: {addr}"),
@@ -409,10 +430,20 @@ STR = {
         "help": ("🆘 সাহায্য ও সাপোর্ট\n━━━━━━━━━━━━━━━━━━━━\n\n"
                  "কোনো সমস্যায় পড়েছেন? আমাদের অ্যাডমিন আপনাকে সাহায্য করতে প্রস্তুত।\n\n"
                  "👤 অ্যাডমিন: {admin}\n\n"
+                 "💳 ওয়ালেট যোগ করুন: /addwallet\n\n"
                  "📩 নিচের বাটনে চেপে আপনার মেসেজ পাঠান।\n"
                  "⏱ আমরা যত দ্রুত সম্ভব উত্তর দেব।\n\n━━━━━━━━━━━━━━━━━━━━"),
         "help_none": "🆘 সাহায্য\n\nঅ্যাডমিনের যোগাযোগ এখনো সেট করা হয়নি।",
         "btn_contact": "💬 অ্যাডমিনকে মেসেজ করুন", "error": "ত্রুটি: {msg}",
+        "wallet_none": "যোগ করা হয়নি",
+        "wallet_ask": "👛 আপনার BSC (BEP20) ওয়ালেট অ্যাড্রেস পাঠান (0x দিয়ে শুরু):",
+        "wallet_bad": "❌ অ্যাড্রেস ঠিক নয়। এটা 0x দিয়ে শুরু আর ৪২ অক্ষরের হতে হবে। আবার পাঠান:",
+        "wallet_confirm": ("আপনার ওয়ালেট অ্যাড্রেসটা দেখে নিন:\\n\\n👛 {addr}\\n"
+                           "🏦 নেটওয়ার্ক: BSC (BEP20)\\n\\nঠিক আছে?"),
+        "wallet_added": "✅ ওয়ালেট যোগ হয়েছে!\\n👛 {addr}",
+        "wallet_cancelled": "বাতিল করা হয়েছে। ওয়ালেট যোগ করতে /addwallet লিখুন।",
+        "wd_wallet_line": "\\n👛 ওয়ালেট: {addr}",
+        "wd_no_wallet": "\\n👛 ওয়ালেট: যোগ করা হয়নি\\n\\n❌ আগে আপনার BSC (BEP20) ওয়ালেট যোগ করুন: /addwallet",
     },
 }
 
@@ -567,29 +598,32 @@ def balance_of(u: dict) -> float:
 async def show_withdraw(q, ctx):
     uid = q.from_user.id
     ctx.user_data.pop("await", None)
-    ctx.user_data.pop("wd_addr", None)
     u = DATA["users"].get(str(uid), {})
     bal = balance_of(u)
+    wallet = u.get("wallet", "")
     text = T(uid, "wd_head", bal=f"{bal:.2f}", min=f"{MIN_WITHDRAW:g}")
+    if not wallet:
+        await q.edit_message_text(text + T(uid, "wd_no_wallet"))
+        return
+    text += T(uid, "wd_wallet_line", addr=wallet)
     if bal + 1e-9 < MIN_WITHDRAW:
         await q.edit_message_text(text + T(uid, "wd_low", min=f"{MIN_WITHDRAW:g}"))
         return
     await q.edit_message_text(text, reply_markup=Markup([[
-        ibtn(T(uid, "wd_btn_start"), cb="wd_start", style="success")]]))
+        ibtn(T(uid, "wd_btn_confirm"), cb="wd_ok", style="success"),
+        ibtn(T(uid, "wd_btn_cancel"), cb="wd_no", style="danger")]]))
 
 
-async def wd_start(q, ctx):
-    uid = q.from_user.id
-    u = DATA["users"].get(str(uid), {})
-    if balance_of(u) + 1e-9 < MIN_WITHDRAW:
-        await q.edit_message_text(T(uid, "wd_low_now", min=f"{MIN_WITHDRAW:g}"))
+async def addwallet_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/addwallet: ask for a BSC (BEP20) address."""
+    if not await ensure_access(update, ctx):
         return
     ctx.user_data["await"] = "wallet"
-    await q.edit_message_text(T(uid, "wd_ask"))
+    await update.message.reply_text(T(update.effective_user.id, "wallet_ask"))
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Plain text: only used to receive the wallet address during a withdraw."""
+    """Plain text: only used to receive the wallet address after /addwallet."""
     if not await ensure_access(update, ctx):
         return
     if ctx.user_data.get("await") != "wallet":
@@ -597,27 +631,41 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     addr = (update.message.text or "").strip()
     if not re.fullmatch(r"0x[a-fA-F0-9]{40}", addr):
-        await update.message.reply_text(T(uid, "wd_bad"))
+        await update.message.reply_text(T(uid, "wallet_bad"))
         return
-    u = DATA["users"].get(str(uid), {})
-    bal = balance_of(u)
     ctx.user_data.pop("await", None)
-    if bal + 1e-9 < MIN_WITHDRAW:
-        await update.message.reply_text(T(uid, "wd_low_now", min=f"{MIN_WITHDRAW:g}"))
-        return
-    ctx.user_data["wd_addr"] = addr
+    ctx.user_data["wallet_new"] = addr
     await update.message.reply_text(
-        T(uid, "wd_confirm", amt=f"{bal:.2f}", addr=addr),
-        reply_markup=Markup([[ibtn(T(uid, "wd_btn_confirm"), cb="wd_ok", style="success"),
-                              ibtn(T(uid, "wd_btn_cancel"), cb="wd_no", style="danger")]]))
+        T(uid, "wallet_confirm", addr=addr),
+        reply_markup=Markup([[ibtn(T(uid, "wd_btn_confirm"), cb="wal_ok", style="success"),
+                              ibtn(T(uid, "wd_btn_cancel"), cb="wal_no", style="danger")]]))
+
+
+async def wallet_confirm(q, ctx):
+    uid = q.from_user.id
+    addr = ctx.user_data.pop("wallet_new", None)
+    u = DATA["users"].get(str(uid))
+    if not addr or u is None:
+        await q.edit_message_text(T(uid, "wallet_cancelled"))
+        return
+    u["wallet"] = addr
+    mark_dirty()
+    await save_data()  # wallet is money-related: save right away
+    await q.edit_message_text(T(uid, "wallet_added", addr=addr))
+
+
+async def wallet_cancel(q, ctx):
+    ctx.user_data.pop("wallet_new", None)
+    ctx.user_data.pop("await", None)
+    await q.edit_message_text(T(q.from_user.id, "wallet_cancelled"))
 
 
 async def wd_confirm(q, ctx):
     uid = q.from_user.id
-    addr = ctx.user_data.pop("wd_addr", None)
     u = DATA["users"].get(str(uid))
-    if not addr or u is None:
-        await q.edit_message_text(T(uid, "wd_cancelled"))
+    addr = (u or {}).get("wallet", "")
+    if not addr:
+        await q.edit_message_text(T(uid, "wd_no_wallet").strip())
         return
     bal = balance_of(u)
     if bal + 1e-9 < MIN_WITHDRAW:
@@ -632,6 +680,7 @@ async def wd_confirm(q, ctx):
         "amount": amt, "address": addr, "network": "BEP20", "status": "pending",
         "created": time.time()}
     mark_dirty()
+    await save_data()  # money state: save right away
     await q.edit_message_text(T(uid, "wd_done", no=no, amt=f"{amt:.2f}"))
     if ADMIN_CHAT_ID:
         try:
@@ -639,14 +688,12 @@ async def wd_confirm(q, ctx):
             await ctx.bot.send_message(
                 ADMIN_CHAT_ID,
                 f"💳 New withdrawal #{no}\n👤 {who} · id {uid}\n💵 ${amt:.2f}\n"
-                f"🏦 Binance BEP20\n👛 {addr}\n\nOpen the admin panel to mark it Paid or Reject.")
+                f"🏦 BSC (BEP20)\n👛 {addr}\n\nOpen the admin panel to mark it Paid or Reject.")
         except Exception as e:
             print("admin notify failed:", type(e).__name__)
 
 
 async def wd_cancel(q, ctx):
-    ctx.user_data.pop("wd_addr", None)
-    ctx.user_data.pop("await", None)
     await q.edit_message_text(T(q.from_user.id, "wd_cancelled"))
 
 
@@ -861,8 +908,9 @@ async def go_from_console(q, ctx, idx: int):
 async def show_history(q, ctx):
     uid = q.from_user.id
     u = DATA["users"].get(str(uid), {})
-    head = T(uid, "history_head", bal=f"{balance_of(u):.2f}", tot=f"{u.get('earned', 0):.2f}",
-             n=u.get("otps", 0))
+    head = T(uid, "history_head", id=uid, name=u.get("name") or q.from_user.full_name,
+             n=u.get("otps", 0), bal=f"{balance_of(u):.2f}",
+             wallet=u.get("wallet") or T(uid, "wallet_none"))
     rows = HISTORY.get(q.message.chat_id, [])[-10:][::-1]
     if not rows:
         await q.edit_message_text(head + T(uid, "history_none"))
@@ -970,10 +1018,14 @@ async def deliver_to_owner(bot, owner: dict, it: dict):
     else:
         text, markup = f"{head}\n{msg}", None
     await bot.send_message(owner["chat_id"], text, reply_markup=markup)
-    HISTORY.setdefault(owner["chat_id"], []).append(
-        {"time": time.time(), "flag": flag, "svc": svc["name"], "number": number,
-         "code": code or msg[:30]})
-    del HISTORY[owner["chat_id"]][:-30]
+    # store history in DATA so it survives a restart
+    chat_id = owner["chat_id"]
+    rows = HISTORY.setdefault(chat_id, [])
+    rows.append({"time": time.time(), "flag": flag, "svc": svc["name"], "number": number,
+                 "code": code or msg[:30]})
+    del rows[:-30]  # keep only the latest 30 per user
+    DATA["history"][str(chat_id)] = rows
+    mark_dirty()
 
 
 async def handle_new_otp(bot, it: dict):
@@ -1049,13 +1101,47 @@ def _fb_url() -> str:
     return f"{FIREBASE_DB_URL.rstrip('/')}/{FIREBASE_PATH}.json"
 
 
-def _fb_params():
-    return {"auth": FIREBASE_SECRET} if FIREBASE_SECRET else None
+# --- Firebase auth via Service Account (OAuth2 access token) ---
+_fb_token_cache = {"token": None, "expiry": 0.0}
+
+
+def _fb_token_blocking() -> str | None:
+    """Refresh an OAuth2 access token from the Service Account (blocking)."""
+    if not FIREBASE_SECRET:
+        return None
+    now = time.time()
+    if _fb_token_cache["token"] and _fb_token_cache["expiry"] > now + 60:
+        return _fb_token_cache["token"]
+    scopes = [
+        "https://www.googleapis.com/auth/firebase.database",
+        "https://www.googleapis.com/auth/userinfo.email",
+    ]
+    if FIREBASE_SECRET.strip().startswith("{"):
+        info = json.loads(FIREBASE_SECRET)
+        creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+    else:
+        creds = service_account.Credentials.from_service_account_file(FIREBASE_SECRET, scopes=scopes)
+    creds.refresh(GoogleRequest())
+    _fb_token_cache["token"] = creds.token
+    _fb_token_cache["expiry"] = now + 3500  # tokens last ~1 hour
+    return creds.token
+
+
+async def _fb_params():
+    """Return ?access_token=... for Firebase RTDB (or None if Firebase is not configured)."""
+    if not FIREBASE_SECRET:
+        return None
+    try:
+        tok = await asyncio.to_thread(_fb_token_blocking)
+    except Exception as e:
+        print("Firebase token error:", type(e).__name__)
+        return None
+    return {"access_token": tok} if tok else None
 
 
 def _normalize():
     """Firebase drops empty dicts/lists and may turn lists into dicts: restore the shapes."""
-    for k in ("users", "days", "services", "countries", "withdrawals"):
+    for k in ("users", "days", "services", "countries", "withdrawals", "history"):
         if not isinstance(DATA.get(k), dict):
             DATA[k] = {}
     if not isinstance(DATA.get("totals"), dict):
@@ -1069,6 +1155,16 @@ def _normalize():
     DATA.setdefault("last_time", 0)
     DATA.setdefault("wd_seq", 0)
     DATA["owners"] = OWNERS
+    # restore HISTORY from DATA["history"]
+    HISTORY.clear()
+    for uid, rows in DATA["history"].items():
+        if isinstance(rows, dict):
+            rows = [rows[k] for k in sorted(rows, key=lambda x: int(x) if str(x).isdigit() else 0)]
+        if isinstance(rows, list):
+            try:
+                HISTORY[int(uid)] = [r for r in rows if isinstance(r, dict)]
+            except (ValueError, TypeError):
+                continue
 
 
 async def load_data():
@@ -1080,7 +1176,7 @@ async def load_data():
     for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=20) as c:
-                r = await c.get(_fb_url(), params=_fb_params())
+                r = await c.get(_fb_url(), params=await _fb_params())
                 r.raise_for_status()
                 loaded = r.json()
             if isinstance(loaded, dict):
@@ -1102,11 +1198,13 @@ async def save_data():
     if not FIREBASE_DB_URL:
         DIRTY = False
         return
+    # make sure the latest history is included
+    DATA["history"] = {str(k): v for k, v in HISTORY.items()}
     body = json.dumps(DATA)
     DIRTY = False
     try:
         async with httpx.AsyncClient(timeout=20) as c:
-            r = await c.put(_fb_url(), params=_fb_params(), content=body,
+            r = await c.put(_fb_url(), params=await _fb_params(), content=body,
                             headers={"Content-Type": "application/json"})
             r.raise_for_status()
     except Exception as e:
@@ -1130,7 +1228,7 @@ def touch_user(user):
     if u is None:
         DATA["users"][uid] = {"name": name, "username": uname, "joined": time.time(),
                               "verified": False, "otps": 0, "earned": 0.0, "balance": 0.0,
-                              "lang": "en"}
+                              "lang": "en", "wallet": ""}
         mark_dirty()
     elif u.get("name") != name or u.get("username", "") != uname:
         u["name"], u["username"] = name, uname
@@ -1290,7 +1388,7 @@ button.ok{{background:#2e9e4f}} button.no{{background:#c9473d}}
 <h1>📊 {esc(BOT_NAME)} — Admin Panel</h1>
 <div class="muted">Auto-refreshes every 20s · times in UTC · earning = OTPs × {money(OTP_RATE)}</div>
 <div class="grid">{cards_html}</div>
-<h2>Withdrawals (Binance BEP20)</h2>{_wd_table()}
+<h2>Withdrawals (BSC (BEP20))</h2>{_wd_table()}
 <h2>Last 7 days</h2>{days_t}
 <h2>By service</h2>{svc_t}
 <h2>Top countries</h2>{ctry_t}
@@ -1434,8 +1532,10 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await go_from_console(q, ctx, int(data.split(":")[1]))
     elif data.startswith("lang:"):
         await set_language(q, ctx, data.split(":", 1)[1])
-    elif data == "wd_start":
-        await wd_start(q, ctx)
+    elif data == "wal_ok":
+        await wallet_confirm(q, ctx)
+    elif data == "wal_no":
+        await wallet_cancel(q, ctx)
     elif data == "wd_ok":
         await wd_confirm(q, ctx)
     elif data == "wd_no":
@@ -1464,6 +1564,8 @@ async def post_shutdown(app):
     runner = app.bot_data.get("runner")
     if runner:
         await runner.cleanup()
+    # make sure history is included in the final save
+    DATA["history"] = {str(k): v for k, v in HISTORY.items()}
     await save_data()
 
 
@@ -1471,6 +1573,7 @@ def main():
     app = (Application.builder().token(BOT_TOKEN)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("addwallet", addwallet_cmd))
     app.add_handler(MessageHandler(filters.Text(MENU_TEXTS), on_menu_text))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_button))
