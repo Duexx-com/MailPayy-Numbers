@@ -12,6 +12,7 @@ import random
 import re
 import string
 import time
+from datetime import datetime
 
 import httpx
 from aiohttp import web
@@ -77,7 +78,13 @@ SHOW_TAIL = 3
 BASE_URL = BASE_URL.rstrip("/")
 HEADERS = {"mauthapi": API_KEY}
 
-FEED_EVERY = 5
+# iVAS SMS (ivasms.com) mode is switched on automatically when API_BASE_URL points to ivasms.com
+# (or set PROVIDER=ivas). Anything else uses the old provider API.
+IVAS = "ivasms.com" in BASE_URL.lower() or _env("PROVIDER", "").lower() == "ivas"
+IVAS_MAX_PER_MIN = 9          # provider allows 10 requests/min per account; stay below it
+IVAS_POOL_TTL = 300           # seconds the numbers list is cached
+
+FEED_EVERY = 10 if IVAS else 5
 CHANNEL_GAP = 3
 VERIFY_TTL = 600
 OWNER_TTL = 3 * 3600
@@ -601,19 +608,22 @@ async def show_countries(q, ctx, svc_key: str):
         await show_services(q, ctx)
         return
     nav = [ibtn(T(uid, "btn_refresh"), cb=f"svc:{svc_key}", style="primary"), ibtn(T(uid, "btn_back"), cb="back_svc", style="primary")]
-    res = await call("GET", "liveaccess")
+    if IVAS:
+        countries, country_hits = ivas_group(await ivas_numbers(), svc["name"])
+    else:
+        res = await call("GET", "liveaccess")
 
-    services_api = (res.get("data") or {}).get("services", []) if code_of(res) == 200 else []
-    entry = next((s for s in services_api if str(s.get("sid", "")).lower() == svc["name"].lower()), None)
+        services_api = (res.get("data") or {}).get("services", []) if code_of(res) == 200 else []
+        entry = next((s for s in services_api if str(s.get("sid", "")).lower() == svc["name"].lower()), None)
 
-    range_hits, country_hits = await service_activity(svc["name"])
+        range_hits, country_hits = await service_activity(svc["name"])
 
-    # Merge manual ranges with the provider's ranges
-    provider_ranges = entry.get("ranges", []) if entry else []
-    manual_ranges = svc.get("ranges", [])
-    all_ranges = list(set(provider_ranges + manual_ranges))
+        # Merge manual ranges with the provider's ranges
+        provider_ranges = entry.get("ranges", []) if entry else []
+        manual_ranges = svc.get("ranges", [])
+        all_ranges = list(set(provider_ranges + manual_ranges))
 
-    countries = group_countries(all_ranges, range_hits)
+        countries = group_countries(all_ranges, range_hits)
     if not countries:
         ctx.user_data["svc_key"] = svc_key
         ctx.user_data["countries"] = {}
@@ -662,17 +672,21 @@ async def show_numbers(q, ctx, iso: str, ri: int | None = None):
     ranges = country["ranges"]
     ri = random.randrange(len(ranges)) if ri is None else ri % len(ranges)
     rng = ranges[ri]
-    rid = re.sub(r"[^0-9]", "", rng)
-
-    results = await asyncio.gather(*[call("POST", "getnum", {"rid": rid}) for _ in range(NUMBERS_PER_TAP)])
     numbers, out_of_stock, err = [], False, None
-    for r in results:
-        if code_of(r) == 200 and r.get("data"):
-            numbers.append(r["data"]["no_plus_number"])
-        elif code_of(r) == 2946:
-            out_of_stock = True
-        else:
-            err = r.get("message")
+    if IVAS:
+        rid = rng
+        numbers = await ivas_pick(rng)
+        out_of_stock = not numbers
+    else:
+        rid = re.sub(r"[^0-9]", "", rng)
+        results = await asyncio.gather(*[call("POST", "getnum", {"rid": rid}) for _ in range(NUMBERS_PER_TAP)])
+        for r in results:
+            if code_of(r) == 200 and r.get("data"):
+                numbers.append(r["data"]["no_plus_number"])
+            elif code_of(r) == 2946:
+                out_of_stock = True
+            else:
+                err = r.get("message")
     if not numbers:
         msg = T(uid, "out_of_stock") if out_of_stock else T(uid, "error", msg=err)
         await safe_edit(q, msg, Markup([[ibtn(T(uid, "btn_change"), cb="chg", style="primary"), ibtn(T(uid, "btn_country"), cb="back_cty", style="primary")]]))
@@ -694,12 +708,16 @@ async def show_numbers(q, ctx, iso: str, ri: int | None = None):
 # ----------------------------------------------------------------------
 async def show_console(q, ctx):
     uid = q.from_user.id
-    res = await call("GET", "console")
     back = [ibtn(T(uid, "btn_refresh"), cb="console", style="primary"), ibtn(T(uid, "btn_back2"), cb="back_svc", style="primary")]
-    if code_of(res) != 200:
-        await safe_edit(q, T(uid, "error", msg=res.get("message")), Markup([back]))
-        return
-    hits = (res.get("data") or {}).get("hits", [])[:CONSOLE_ROWS]
+    if IVAS:
+        hits = [{"sid": it.get("sid") or "SMS", "range": it.get("range_name") or "", "time": it["time"], "message": it["message"]}
+                for it in reversed(IVAS_MSGS["rows"])][:CONSOLE_ROWS]
+    else:
+        res = await call("GET", "console")
+        if code_of(res) != 200:
+            await safe_edit(q, T(uid, "error", msg=res.get("message")), Markup([back]))
+            return
+        hits = (res.get("data") or {}).get("hits", [])[:CONSOLE_ROWS]
     ctx.user_data["console"] = hits
     if not hits:
         text = T(uid, "console_empty")
@@ -709,7 +727,7 @@ async def show_console(q, ctx):
     rows, seen = [], set()
     for i, h in enumerate(hits):
         key = (h.get("sid"), h.get("range"))
-        if key in seen or len(rows) >= CONSOLE_BUTTONS: continue
+        if IVAS or key in seen or len(rows) >= CONSOLE_BUTTONS: continue
         seen.add(key)
         rows.append([ibtn(f"⚡ {h.get('sid', '?')} {h.get('range', '?')}", cb=f"go:{i}", style="success")])
     rows.append(back)
@@ -743,9 +761,123 @@ async def show_history(q, ctx):
     await q.edit_message_text(head + "\n\n".join(lines))
 
 # ----------------------------------------------------------------------
+# iVAS SMS provider (rate limit: 10 requests / minute for the whole account)
+# ----------------------------------------------------------------------
+IVAS_POOL: dict = {"t": 0.0, "rows": []}   # numbers assigned to the account
+IVAS_MSGS: dict = {"t": 0.0, "rows": []}   # recent messages (oldest first)
+_IVAS_LOCK = asyncio.Lock()
+_IVAS_STAMPS: list[float] = []
+
+async def ivas_get(path: str, params: dict | None = None):
+    """GET one endpoint. Own limiter keeps us under the provider's per-minute cap. Returns JSON or None."""
+    async with _IVAS_LOCK:
+        now = time.time()
+        _IVAS_STAMPS[:] = [t for t in _IVAS_STAMPS if now - t < 60]
+        if len(_IVAS_STAMPS) >= IVAS_MAX_PER_MIN:
+            await asyncio.sleep(max(0.0, 60 - (now - _IVAS_STAMPS[0])) + 0.3)
+        _IVAS_STAMPS.append(time.time())
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(f"{BASE_URL}/{path}", params=params,
+                                 headers={"Authorization": f"Bearer {API_KEY}", "Accept": "application/json"})
+        if r.status_code == 429:
+            await asyncio.sleep(min(int(r.headers.get("Retry-After", "30") or 30), 90))
+            return None
+        if r.status_code != 200:
+            print("ivas error:", path, r.status_code, r.text[:120])
+            return None
+        j = r.json()
+        return j if j.get("success") else None
+    except Exception as e:
+        print("ivas request failed:", type(e).__name__)
+        return None
+
+def _iso_ms(s) -> int:
+    try:
+        return int(datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp() * 1000)
+    except Exception:
+        return 0
+
+async def ivas_numbers(force: bool = False) -> list:
+    """All numbers on the account: [{"number": "2588...", "range_name": "MOZAMBIQUE 2950"}]"""
+    if not force and IVAS_POOL["rows"] and time.time() - IVAS_POOL["t"] < IVAS_POOL_TTL:
+        return IVAS_POOL["rows"]
+    rows, page = [], 1
+    while page <= 10:
+        res = await ivas_get("numbers", {"per_page": 100, "page": page})
+        if res is None:
+            break
+        for n in res.get("data") or []:
+            num = re.sub(r"\D", "", str(n.get("number", "")))
+            if num:
+                rows.append({"number": num, "range_name": str(n.get("range_name") or "")})
+        if page >= ((res.get("pagination") or {}).get("last_page") or page):
+            break
+        page += 1
+    if rows:
+        IVAS_POOL.update(t=time.time(), rows=rows)
+    return IVAS_POOL["rows"]
+
+async def ivas_collect():
+    """Latest delivered messages as feed items (oldest first). None on failure."""
+    start = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    res = await ivas_get("messages", {"per_page": 200, "start_date": start})
+    if res is None:
+        return None
+    items = []
+    for m in res.get("data") or []:
+        ms = _iso_ms(m.get("received_at"))
+        number = re.sub(r"\D", "", str(m.get("number", "")))
+        message = str(m.get("message", ""))
+        items.append({"key": f"{ms}|{number}|{message}", "time": ms, "number": number, "message": message,
+                      "range": None, "range_name": str(m.get("range_name") or ""), "sid": m.get("source")})
+    items.sort(key=lambda i: i["time"])
+    IVAS_MSGS["rows"] = items[-200:]
+    IVAS_MSGS["t"] = time.time()
+    return items
+
+def ivas_group(pool: list, service_name: str):
+    """Group the account's numbers by country. Returns (countries, country_hits)."""
+    hits_range, country_hits = {}, {}
+    for it in IVAS_MSGS["rows"]:
+        if str(it.get("sid") or "").lower() != service_name.lower():
+            continue
+        hits_range[it["range_name"]] = hits_range.get(it["range_name"], 0) + 1
+        c = lookup_country(it["number"])
+        if c: country_hits[c[0]] = country_hits.get(c[0], 0) + 1
+    tmp = {}
+    for row in pool:
+        c = lookup_country(row["number"])
+        if not c: continue
+        iso, name, dial = c
+        e = tmp.setdefault(iso, {"name": name, "dial": dial, "ranges": {}})
+        e["ranges"][row["range_name"]] = e["ranges"].get(row["range_name"], 0) + 1
+    countries = {}
+    for iso, e in tmp.items():
+        names = sorted(e["ranges"], key=lambda r: (-hits_range.get(r, 0), -e["ranges"][r]))
+        countries[iso] = {"name": e["name"], "dial": e["dial"], "ranges": names[:MAX_RANGES],
+                          "total_ranges": len(names), "stock": sum(e["ranges"].values())}
+    return countries, country_hits
+
+async def ivas_pick(range_name: str) -> list:
+    """Pick NUMBERS_PER_TAP numbers of a range, free ones first, longest-idle ones if the range is busy."""
+    pool = await ivas_numbers()
+    mine = [r["number"] for r in pool if r["range_name"] == range_name]
+    free = [n for n in mine if n not in OWNERS]
+    random.shuffle(free)
+    picked = free[:NUMBERS_PER_TAP]
+    if len(picked) < NUMBERS_PER_TAP:
+        busy = sorted((n for n in mine if n in OWNERS), key=lambda n: OWNERS[n].get("ts", 0))
+        picked += busy[:NUMBERS_PER_TAP - len(picked)]
+    return picked
+
+# ----------------------------------------------------------------------
 # OTP delivery
 # ----------------------------------------------------------------------
 async def collect_feed():
+    if IVAS:
+        items = await ivas_collect()
+        return (items or []), items is not None, True
     items, keys = [], set()
     own = await fetch_otps()
     own_ok = own is not None
@@ -1370,6 +1502,15 @@ def _to_ms(t) -> int:
     return t * 1000 if t < 10**11 else t
 
 async def live_logs() -> dict:
+    if IVAS:
+        rows = []
+        for it in reversed(IVAS_MSGS["rows"][-PANEL_LOG_MAX:]):
+            digits = it["number"]
+            c = lookup_country(digits)
+            rows.append({"ms": it["time"], "time": fmt_time(it["time"] / 1000), "sid": str(it.get("sid") or "SMS"),
+                         "range": (digits[:7] + "XXX") if digits else "N/A", "sender": "",
+                         "country": c[1] if c else "Unknown", "message": hide_numbers(it["message"])})
+        return {"rows": rows, "ok": bool(IVAS_MSGS["t"])}
     if time.time() - _LOG_CACHE["t"] < 3:
         return {"rows": _LOG_CACHE["rows"], "ok": _LOG_CACHE["ok"]}
     res_c, own = await asyncio.gather(call("GET", "console"), fetch_otps())
@@ -1848,71 +1989,4 @@ async def on_menu_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif key == "btn_lang": await show_language(q, ctx)
     elif key == "btn_help": await show_help(q, ctx)
 
-async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    data = q.data
-    if data == "verify":
-        await on_verify(q, ctx)
-        return
-    await q.answer()
-    if not await ensure_access(update, ctx): return
-
-    if data == "back_svc": await show_services(q, ctx)
-    elif data.startswith("svc:"): await show_countries(q, ctx, data.split(":", 1)[1])
-    elif data.startswith("cty:"): await show_numbers(q, ctx, data.split(":", 1)[1])
-    elif data == "back_cty": await show_countries(q, ctx, ctx.user_data.get("svc_key", ""))
-    elif data in ("chg", "pfx"):
-        st = ctx.user_data.get("num")
-        if not st:
-            await show_services(q, ctx)
-            return
-        if data == "pfx":
-            n_ranges = len(ctx.user_data["countries"][st["iso"]]["ranges"])
-            if n_ranges < 2:
-                await q.answer(T(q.from_user.id, "one_prefix"), show_alert=True)
-                return
-            await show_numbers(q, ctx, st["iso"], st["ri"] + 1)
-        else: await show_numbers(q, ctx, st["iso"], st["ri"])
-    elif data == "plus":
-        st = ctx.user_data.get("num")
-        if not st or not st["numbers"]: return
-        st["plus"] = not st["plus"]
-        text, markup = render_numbers(ctx, q.from_user.id)
-        await safe_edit(q, text, markup)
-    elif data == "console": await show_console(q, ctx)
-    elif data.startswith("go:"): await go_from_console(q, ctx, int(data.split(":")[1]))
-    elif data.startswith("lang:"): await set_language(q, ctx, data.split(":", 1)[1])
-    elif data == "wal_ok": await wallet_confirm(q, ctx)
-    elif data == "wal_no": await wallet_cancel(q, ctx)
-    elif data == "wd_ok": await wd_confirm(q, ctx)
-    elif data == "wd_no": await wd_cancel(q, ctx)
-
-async def post_init(app):
-    await load_data()
-    await app.bot.set_my_commands([])
-    tasks = [asyncio.create_task(feed_loop(app.bot)), asyncio.create_task(saver())]
-    if CHANNEL_ID: tasks.append(asyncio.create_task(channel_sender(app.bot)))
-    app.bot_data["tasks"] = tasks
-    runner = web.AppRunner(make_web_app(app.bot))
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    app.bot_data["runner"] = runner
-
-async def post_shutdown(app):
-    for t in app.bot_data.get("tasks", []): t.cancel()
-    runner = app.bot_data.get("runner")
-    if runner: await runner.cleanup()
-    DATA["history"] = {str(k): v for k, v in HISTORY.items()}
-    await save_data()
-
-def main():
-    app = (Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build())
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("addwallet", addwallet_cmd))
-    app.add_handler(MessageHandler(filters.Text(MENU_TEXTS), on_menu_text))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app.add_handler(CallbackQueryHandler(on_button))
-    app.run_polling()
-
-if __name__ == "__main__":
-    main()
+async def on_button(update: Update, ctx: Conte
