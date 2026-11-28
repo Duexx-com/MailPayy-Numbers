@@ -1,5 +1,5 @@
 """
-Telegram number / OTP bot + advanced web admin panel.
+MAX SMS - Telegram number / OTP bot + modern web admin panel.
 """
 import asyncio
 import base64
@@ -12,7 +12,6 @@ import random
 import re
 import string
 import time
-import secrets
 
 import httpx
 from aiohttp import web
@@ -46,11 +45,13 @@ PORT = int(_env("PORT", "10000"))
 ADMIN_USERNAME = _env("ADMIN_USERNAME", "")
 ADMIN_CHAT_ID = int(_env("ADMIN_CHAT_ID", "0") or 0)
 
-BOT_NAME = _env("BOT_NAME", "My Number Bot")
-# ডিফল্ট রেট 0.005 করা হলো
+BOT_NAME = _env("BOT_NAME", "MAX SMS")
 OTP_RATE = float(_env("OTP_RATE", "0.005"))
 MIN_WITHDRAW = float(_env("MIN_WITHDRAW", "0.5"))
 NUMBERS_PER_TAP = int(_env("NUMBERS_PER_TAP", "3"))
+
+# Hours added to UTC for times shown in the admin panel (6 = Bangladesh)
+TZ_OFFSET = float(_env("TZ_OFFSET", "6"))
 
 CHANNEL_ID = _env("CHANNEL_ID", "")
 CHANNEL_URL = _env("CHANNEL_URL", "")
@@ -59,7 +60,6 @@ OTP_GROUP_URL = _env("OTP_GROUP_URL", "")
 
 JOIN_CHANNELS = json.loads(_env("JOIN_CHANNELS", "") or "[]")
 
-# ডিফল্ট সার্ভিস
 DEFAULT_SERVICES = {
     "whatsapp":  {"name": "WhatsApp",  "icon": "💬", "style": "primary", "emoji_id": "", "all_countries": True, "ranges": []},
     "facebook":  {"name": "Facebook",  "icon": "📘", "style": "danger",  "emoji_id": "", "all_countries": False, "ranges": []},
@@ -85,6 +85,8 @@ SAVE_EVERY = 30
 CONSOLE_ROWS = 10
 CONSOLE_BUTTONS = 6
 MAX_COUNTRIES = 60
+SESSION_TTL = 7 * 86400
+PANEL_LOG_MAX = 50
 
 VERIFIED: dict[int, float] = {}
 OWNERS: dict[str, dict] = {}
@@ -96,8 +98,6 @@ DATA: dict = {"users": {}, "totals": {"otps": 0, "earned": 0.0}, "days": {}, "se
               "countries": {}, "recent": [], "owners": OWNERS, "last_time": 0,
               "withdrawals": {}, "wd_seq": 0, "history": {}, "manual_services": DEFAULT_SERVICES}
 DIRTY = False
-DATA_REV = 0
-SAVE_LOCK = asyncio.Lock()
 
 # ----------------------------------------------------------------------
 # Countries
@@ -154,6 +154,13 @@ def flag_of(iso: str) -> str:
     if len(iso) != 2 or not iso.isalpha():
         return "🌐"
     return "".join(chr(0x1F1E6 + ord(c) - 65) for c in iso.upper())
+
+def iso_by_name(name: str) -> str:
+    low = (name or "").strip().lower()
+    for iso, nm in DIAL.values():
+        if nm.lower() == low or iso.lower() == low:
+            return iso
+    return ""
 
 # ----------------------------------------------------------------------
 # Helpers
@@ -293,11 +300,11 @@ STR = {
         "wallet_none": "Not added",
         "wallet_ask": "👛 Send your BSC (BEP20) wallet address (starts with 0x):",
         "wallet_bad": "❌ Invalid address. It must start with 0x and be 42 characters long. Send it again:",
-        "wallet_confirm": ("Please check your wallet address:\\n\\n👛 {addr}\\n🏦 Network: BSC (BEP20)\\n\\nIs it correct?"),
-        "wallet_added": "✅ Wallet added!\\n👛 {addr}",
+        "wallet_confirm": ("Please check your wallet address:\n\n👛 {addr}\n🏦 Network: BSC (BEP20)\n\nIs it correct?"),
+        "wallet_added": "✅ Wallet added!\n👛 {addr}",
         "wallet_cancelled": "Cancelled. Type /addwallet to add a wallet.",
-        "wd_wallet_line": "\\n👛 Wallet: {addr}",
-        "wd_no_wallet": "\\n👛 Wallet: not added\\n\\n❌ Add your BSC (BEP20) wallet first: /addwallet",
+        "wd_wallet_line": "\n👛 Wallet: {addr}",
+        "wd_no_wallet": "\n👛 Wallet: not added\n\n❌ Add your BSC (BEP20) wallet first: /addwallet",
     },
     "bn": {
         "btn_number": "⚡ নম্বর নিন", "btn_withdraw": "💳 উইথড্র", "btn_history": "👤 আমার হিস্ট্রি",
@@ -341,11 +348,11 @@ STR = {
         "wallet_none": "যোগ করা হয়নি",
         "wallet_ask": "👛 আপনার BSC (BEP20) ওয়ালেট অ্যাড্রেস পাঠান (0x দিয়ে শুরু):",
         "wallet_bad": "❌ অ্যাড্রেস ঠিক নয়। এটা 0x দিয়ে শুরু আর ৪২ অক্ষরের হতে হবে। আবার পাঠান:",
-        "wallet_confirm": ("আপনার ওয়ালেট অ্যাড্রেসটা দেখে নিন:\\n\\n👛 {addr}\\n🏦 নেটওয়ার্ক: BSC (BEP20)\\n\\nঠিক আছে?"),
-        "wallet_added": "✅ ওয়ালেট যোগ হয়েছে!\\n👛 {addr}",
+        "wallet_confirm": ("আপনার ওয়ালেট অ্যাড্রেসটা দেখে নিন:\n\n👛 {addr}\n🏦 নেটওয়ার্ক: BSC (BEP20)\n\nঠিক আছে?"),
+        "wallet_added": "✅ ওয়ালেট যোগ হয়েছে!\n👛 {addr}",
         "wallet_cancelled": "বাতিল করা হয়েছে। ওয়ালেট যোগ করতে /addwallet লিখুন।",
-        "wd_wallet_line": "\\n👛 ওয়ালেট: {addr}",
-        "wd_no_wallet": "\\n👛 ওয়ালেট: যোগ করা হয়নি\\n\\n❌ আগে আপনার BSC (BEP20) ওয়ালেট যোগ করুন: /addwallet",
+        "wd_wallet_line": "\n👛 ওয়ালেট: {addr}",
+        "wd_no_wallet": "\n👛 ওয়ালেট: যোগ করা হয়নি\n\n❌ আগে আপনার BSC (BEP20) ওয়ালেট যোগ করুন: /addwallet",
     },
 }
 
@@ -595,17 +602,17 @@ async def show_countries(q, ctx, svc_key: str):
         return
     nav = [ibtn(T(uid, "btn_refresh"), cb=f"svc:{svc_key}", style="primary"), ibtn(T(uid, "btn_back"), cb="back_svc", style="primary")]
     res = await call("GET", "liveaccess")
-    
+
     services_api = (res.get("data") or {}).get("services", []) if code_of(res) == 200 else []
     entry = next((s for s in services_api if str(s.get("sid", "")).lower() == svc["name"].lower()), None)
 
     range_hits, country_hits = await service_activity(svc["name"])
-    
-    # ম্যানুয়াল রেঞ্জ এবং API রেঞ্জ একসাথে মেশানো হচ্ছে
+
+    # Merge manual ranges with the provider's ranges
     provider_ranges = entry.get("ranges", []) if entry else []
     manual_ranges = svc.get("ranges", [])
     all_ranges = list(set(provider_ranges + manual_ranges))
-    
+
     countries = group_countries(all_ranges, range_hits)
     if not countries:
         ctx.user_data["svc_key"] = svc_key
@@ -783,7 +790,7 @@ def build_channel_post(it: dict, owner):
     prefix = (owner or {}).get("range") or re.sub(r"\D", "", d["raw_range"]) or d["digits"][:6]
     msg = it["message"]
 
-    text = (f"{d['flag']} #{d['iso']} {html.escape(str(d['icon']))} {html.escape(str(d['name']))} {html.escape(shown)} | {detect_lang(msg)}\n"
+    text = (f"{d['flag']} #{d['iso']} {d['icon']} {html.escape(d['name'])} {html.escape(shown)} | {detect_lang(msg)}\n"
             f"<blockquote>{html.escape(hide_numbers(msg))}</blockquote>\n"
             f"<blockquote># Prefix: {html.escape(prefix)}</blockquote>")
 
@@ -870,9 +877,8 @@ async def channel_sender(bot):
 # Firebase
 # ----------------------------------------------------------------------
 def mark_dirty():
-    global DIRTY, DATA_REV
+    global DIRTY
     DIRTY = True
-    DATA_REV += 1
 
 def _fb_url() -> str:
     return f"{FIREBASE_DB_URL.rstrip('/')}/{FIREBASE_PATH}.json"
@@ -916,11 +922,11 @@ def _normalize():
     DATA.setdefault("last_time", 0)
     DATA.setdefault("wd_seq", 0)
     DATA["owners"] = OWNERS
-    
+
     # If manual_services is empty in DB, populate default
     if not DATA["manual_services"]:
         DATA["manual_services"] = DEFAULT_SERVICES
-        
+
     HISTORY.clear()
     for uid, rows in DATA["history"].items():
         if isinstance(rows, dict): rows = [rows[k] for k in sorted(rows, key=lambda x: int(x) if str(x).isdigit() else 0)]
@@ -956,21 +962,16 @@ async def save_data():
     if not FIREBASE_DB_URL:
         DIRTY = False
         return
-    # Serialize writes from this process and retain dirty state if data changes mid-save.
-    async with SAVE_LOCK:
-        DATA["history"] = {str(k): v for k, v in HISTORY.items()}
-        revision = DATA_REV
-        body = json.dumps(DATA, ensure_ascii=False)
-        try:
-            async with httpx.AsyncClient(timeout=20) as c:
-                r = await c.put(_fb_url(), params=await _fb_params(), content=body,
-                                headers={"Content-Type": "application/json"})
-                r.raise_for_status()
-            DIRTY = DATA_REV != revision
-        except Exception as e:
-            DIRTY = True
-            print("Firebase save failed:", type(e).__name__,
-                  getattr(getattr(e, "response", None), "status_code", ""))
+    DATA["history"] = {str(k): v for k, v in HISTORY.items()}
+    body = json.dumps(DATA)
+    DIRTY = False
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.put(_fb_url(), params=await _fb_params(), content=body, headers={"Content-Type": "application/json"})
+            r.raise_for_status()
+    except Exception as e:
+        DIRTY = True
+        print("Firebase save failed:", type(e).__name__, getattr(getattr(e, "response", None), "status_code", ""))
 
 async def saver():
     while True:
@@ -1019,78 +1020,288 @@ def record_otp(it: dict, owner):
     mark_dirty()
 
 # ======================================================================
-# NEW ADMIN WEB PANEL (3-dot menu + Beautiful UI)
+# BROADCAST (manual posts from the admin panel)
+# ======================================================================
+BROADCASTS: list[dict] = []   # newest first, memory only
+BC_BIG_LIMIT = 1024           # Telegram photo caption limit
+
+def broadcast_channels() -> list:
+    ids = []
+    if CHANNEL_ID:
+        ids.append(CHANNEL_ID)
+    for c in JOIN_CHANNELS:
+        cid = c.get("chat_id")
+        if cid is not None and str(cid) not in [str(i) for i in ids]:
+            ids.append(cid)
+    return ids
+
+def _clean(s) -> str:
+    return str(s or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+def parse_buttons(raw: str) -> list:
+    """Each line: Label | https://link  -> one button row."""
+    rows = []
+    for line in _clean(raw).split("\n"):
+        if "|" not in line:
+            continue
+        label, _, url = line.partition("|")
+        label, url = label.strip(), url.strip()
+        if label and url.startswith(("http://", "https://", "tg://")):
+            rows.append([ibtn(label, url=url, style="primary")])
+    return rows
+
+def build_broadcast(form: dict, photo: bytes | None) -> dict:
+    kind = form.get("kind", "text")
+    title = _clean(form.get("title"))
+    body = _clean(form.get("body"))
+    note = _clean(form.get("note"))
+    rows = []
+
+    if kind == "stock":
+        country = _clean(form.get("country")) or "Unknown"
+        service = _clean(form.get("service")) or "Unknown"
+        qty = _clean(form.get("qty")) or "0"
+        iso = iso_by_name(country)
+        flag = flag_of(iso) if iso else "🌐"
+        icon = "📩"
+        for s in DATA.get("manual_services", DEFAULT_SERVICES).values():
+            if s["name"].lower() == service.lower():
+                icon = s.get("icon", "📩")
+                break
+        text = ("🔔 <b>NEW STOCK ADDED</b>\n\n"
+                f"<blockquote>🌐 <b>COUNTRY</b> : {flag} {esc(country.upper())}\n"
+                f"📱 <b>SERVICE</b> : {icon} {esc(service.upper())}\n"
+                f"📈 <b>QUANTITY</b> : {esc(qty)}</blockquote>")
+        if BOT_URL:
+            rows.append([ibtn(f"{flag} NUMBER BOT", url=BOT_URL, style="primary")])
+        photo = None
+    else:
+        parts = []
+        if title: parts.append(f"<b>{esc(title)}</b>")
+        if body: parts.append(body)          # admin may use <b> <i> <a href> <code>
+        if note: parts.append(f"<blockquote><b># Note :</b> {esc(note)}</blockquote>")
+        text = "\n".join(parts)
+        if form.get("bot_btn") and BOT_URL:
+            rows.append([ibtn("🤖 Bot Link", url=BOT_URL, style="success")])
+        if form.get("chan_btn") and CHANNEL_URL:
+            rows.append([ibtn("📢 Channel", url=CHANNEL_URL, style="primary")])
+
+    rows += parse_buttons(form.get("buttons", ""))
+    return {"text": text, "photo": photo, "markup": Markup(rows) if rows else None}
+
+async def send_post(bot, chat_id, post: dict):
+    text, photo, markup = post["text"], post["photo"], post["markup"]
+
+    async def _send(parse_mode):
+        if photo and len(text) <= BC_BIG_LIMIT:
+            return await bot.send_photo(chat_id, photo=photo, caption=text or None, parse_mode=parse_mode, reply_markup=markup)
+        if photo:  # caption too long: photo first, text below
+            await bot.send_photo(chat_id, photo=photo)
+        return await bot.send_message(chat_id, text or "—", parse_mode=parse_mode, reply_markup=markup)
+
+    for attempt in range(3):
+        try:
+            try:
+                await _send("HTML")
+            except BadRequest as e:
+                if "parse entities" in str(e).lower():
+                    await _send(None)   # bad HTML typed by admin: send as plain text
+                else:
+                    raise
+            return True
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except Exception:
+            return False
+    return False
+
+async def run_broadcast(bot, post: dict, chats: list, job: dict):
+    for cid in chats:
+        ok = await send_post(bot, cid, post)
+        job["sent" if ok else "failed"] += 1
+        await asyncio.sleep(0.06)
+    job["status"] = "done"
+
+# ======================================================================
+# ADMIN WEB PANEL (login + sidebar, light modern UI)
 # ======================================================================
 esc = html.escape
+COOKIE = "mx_sess"
+
+def fmt_time(ts: float, fmt: str = "%H:%M:%S") -> str:
+    return time.strftime(fmt, time.gmtime(ts + TZ_OFFSET * 3600))
 
 WEB_CSS = """
 <style>
-:root { --bg: #0f1419; --surface: #18202a; --border: #243140; --text: #e6edf3; --muted: #8fa3b8; --primary: #3b82f6; --success: #22c55e; --danger: #ef4444; --warning: #f59e0b; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
-a { color: var(--primary); text-decoration: none; }
-.topbar { background: var(--surface); padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 100; }
-.topbar h1 { font-size: 18px; margin: 0; display: flex; align-items: center; gap: 10px; }
-.menu-container { position: relative; }
-.menu-btn { background: none; border: none; color: var(--text); font-size: 24px; cursor: pointer; padding: 0 10px; }
-.dropdown { display: none; position: absolute; right: 0; top: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; min-width: 180px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); overflow: hidden; }
-.dropdown a { display: block; padding: 10px 15px; color: var(--text); font-size: 14px; border-bottom: 1px solid var(--border); }
-.dropdown a:hover { background: var(--border); }
-.menu-container:hover .dropdown { display: block; }
-.container { max-width: 1200px; margin: 20px auto; padding: 0 20px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 15px; margin-bottom: 30px; }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-.card .k { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
-.card .v { font-size: 24px; font-weight: 700; margin-top: 5px; }
-table { width: 100%; border-collapse: collapse; background: var(--surface); border-radius: 12px; overflow: hidden; margin-bottom: 20px; }
-th, td { padding: 12px 15px; text-align: left; border-bottom: 1px solid var(--border); }
-th { background: var(--bg); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
-.btn { display: inline-block; padding: 6px 12px; border-radius: 6px; font-weight: 600; border: none; cursor: pointer; font-size: 12px; }
-.btn-ok { background: var(--success); color: white; }
-.btn-no { background: var(--danger); color: white; }
-.badge { padding: 4px 8px; border-radius: 20px; font-size: 11px; font-weight: 700; }
-.badge-pending { background: rgba(245, 158, 11, 0.2); color: var(--warning); }
-.badge-paid { background: rgba(34, 197, 94, 0.2); color: var(--success); }
-.badge-rejected { background: rgba(239, 68, 68, 0.2); color: var(--danger); }
-/* Telegram Message Style for OTP Logs */
-.otp-list { display: flex; flex-direction: column; gap: 10px; }
-.otp-msg { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; position: relative; }
-.otp-header { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
-.otp-badge { background: var(--bg); padding: 2px 8px; border-radius: 4px; font-weight: 600; color: var(--text); border: 1px solid var(--border); }
-.otp-content { font-size: 14px; margin-bottom: 6px; }
-.otp-content .sid { color: var(--primary); font-weight: 700; }
-.otp-content .range { font-weight: 600; }
-.otp-code { display: inline-block; background: rgba(255,255,255,0.05); border: 1px dashed var(--border); padding: 6px 10px; border-radius: 6px; font-family: monospace; font-size: 14px; letter-spacing: 1px; margin-top: 4px; }
+:root{--bg:#f6f7fb;--card:#fff;--border:#e8eaf2;--text:#14161f;--muted:#7a8194;--green:#2de5a4;--green-d:#0e9f6e;--blue:#4f8cff;--red:#ef4444;--amber:#f59e0b;--side:260px;--r:18px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,-apple-system,Segoe UI,sans-serif}
+a{color:inherit;text-decoration:none}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.sidebar{position:fixed;inset:0 auto 0 0;width:var(--side);background:#fff;border-right:1px solid var(--border);padding:22px 14px;overflow-y:auto;z-index:50;transition:transform .25s}
+.logo{display:flex;align-items:center;gap:12px;padding:4px 10px 22px}
+.logo i{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#ff5f6d,#ffc371,#2de5a4,#4f8cff);display:grid;place-items:center;color:#fff;font:800 20px sans-serif;font-style:normal;box-shadow:0 6px 16px rgba(79,140,255,.3)}
+.logo b{font-size:21px;letter-spacing:-.5px}
+.grp{font-size:13px;color:var(--text);padding:16px 12px 6px}
+.nav a{display:flex;align-items:center;gap:14px;padding:11px 14px;border-radius:14px;color:#3b4252;margin:2px 0}
+.nav a span.ic{width:22px;text-align:center;font-size:17px}
+.nav a:hover{background:#f1f3f9}
+.nav a.on{background:var(--green);color:#06281d;font-weight:700}
+.nav a em{margin-left:auto;background:var(--red);color:#fff;border-radius:20px;padding:0 8px;font-size:11px;font-style:normal;font-weight:700}
+.main{margin-left:var(--side);min-height:100vh}
+.top{display:flex;align-items:center;gap:12px;padding:16px 26px;background:rgba(255,255,255,.85);backdrop-filter:blur(8px);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:40}
+.top h1{margin:0;font-size:19px}
+.top .sp{flex:1}
+.burger{display:none;background:#fff;border:1px solid var(--border);border-radius:10px;font-size:20px;padding:4px 10px;cursor:pointer}
+.pill{background:#e8fff6;color:var(--green-d);border-radius:20px;padding:5px 12px;font-size:12px;font-weight:700}
+.wrap{padding:24px 26px;max-width:1200px}
+.overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:45}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:22px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--r);padding:18px;box-shadow:0 2px 10px rgba(20,22,31,.03)}
+.stat .k{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+.stat .v{font-size:25px;font-weight:800;margin-top:4px}
+.stat.g{background:linear-gradient(135deg,#e6fff5,#fff)}
+h2{margin:0 0 14px;font-size:20px}
+h3{margin:0 0 12px;font-size:16px}
+.cols{display:grid;grid-template-columns:2fr 1fr;gap:16px;margin-bottom:22px}
+.bars{display:flex;align-items:flex-end;gap:10px;height:170px;padding-top:10px}
+.bars div{flex:1;text-align:center;font-size:11px;color:var(--muted);display:flex;flex-direction:column;justify-content:flex-end;height:100%}
+.bars i{display:block;background:linear-gradient(180deg,var(--green),#9af3d3);border-radius:8px 8px 3px 3px;min-height:3px}
+.bars b{color:var(--text);font-size:12px}
+.rank{display:flex;flex-direction:column;gap:10px}
+.rank .row{font-size:13px}
+.rank .row .t{display:flex;justify-content:space-between;margin-bottom:3px}
+.rank .row .b{height:7px;background:#eef1f7;border-radius:6px;overflow:hidden}
+.rank .row .b i{display:block;height:100%;background:var(--green);border-radius:6px}
+.tablebox{overflow-x:auto;background:var(--card);border:1px solid var(--border);border-radius:var(--r)}
+table{width:100%;border-collapse:collapse;min-width:640px}
+th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:14px;vertical-align:middle}
+th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.6px;background:#fafbfe}
+tr:last-child td{border-bottom:none}
+.btn{display:inline-block;padding:9px 16px;border-radius:12px;font-weight:700;border:none;cursor:pointer;font-size:13px;background:#eef1f7;color:var(--text)}
+.btn.ok{background:var(--green);color:#06281d}
+.btn.no{background:#fee2e2;color:#b91c1c}
+.btn.sm{padding:6px 12px;font-size:12px}
+.badge{padding:4px 10px;border-radius:20px;font-size:11px;font-weight:800;text-transform:uppercase}
+.b-pending{background:#fef3c7;color:#b45309}.b-paid{background:#dcfce7;color:#15803d}.b-rejected{background:#fee2e2;color:#b91c1c}
+.tabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap}
+.tabs a{padding:7px 14px;border-radius:20px;background:#fff;border:1px solid var(--border);font-size:13px;font-weight:600}
+.tabs a.on{background:var(--green);border-color:var(--green);color:#06281d}
+input[type=text],input[type=password],input[type=file],select,textarea{width:100%;padding:11px 14px;border:1px solid var(--border);border-radius:12px;background:#fff;font:inherit;color:var(--text)}
+textarea{resize:vertical}
+input:focus,select:focus,textarea:focus{outline:2px solid rgba(45,229,164,.5);border-color:var(--green)}
+label.f{display:block;font-size:13px;font-weight:600;margin:0 0 5px}
+.fg{margin-bottom:14px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.chk{display:flex;gap:18px;flex-wrap:wrap;margin:6px 0 16px}
+.chk label{display:flex;align-items:center;gap:8px;font-size:14px;background:#f6f7fb;padding:9px 14px;border-radius:12px;cursor:pointer}
+.muted{color:var(--muted)}
+.hint{font-size:12px;color:var(--muted);margin-top:4px}
+.prog{height:8px;background:#eef1f7;border-radius:6px;overflow:hidden;min-width:90px}
+.prog i{display:block;height:100%;background:var(--green)}
+/* Live console */
+.console{background:#fff;border:1px solid var(--border);border-radius:26px;overflow:hidden;box-shadow:0 2px 14px rgba(20,22,31,.04);max-width:760px}
+.c-head{display:flex;justify-content:space-between;align-items:center;padding:18px 20px 8px}
+.c-head .t{font-weight:600;letter-spacing:.5px}
+.live{background:#e8fff6;color:var(--green-d);border-radius:20px;padding:6px 14px;font-weight:700;font-size:13px}
+.live::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:7px;animation:pulse 1.4s infinite}
+@keyframes pulse{50%{opacity:.3}}
+.c-tools{display:flex;gap:10px;padding:8px 20px 16px;border-bottom:1px solid var(--border)}
+.c-tools input{flex:1;font-family:ui-monospace,Menlo,monospace;font-size:13px}
+.next{border:1px solid var(--border);border-radius:12px;padding:10px 14px;font:13px ui-monospace,Menlo,monospace;color:var(--muted);white-space:nowrap}
+.next b{color:var(--green-d)}
+.logs{max-height:68vh;overflow-y:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px;background:#fbfcfe}
+.log{background:#f7f8fb;border:1px solid var(--border);border-left:4px solid var(--green);border-radius:18px;padding:14px 16px}
+.log-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px}
+.log-time{color:#5b6275;font-size:13px}
+.log-r{text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.chip{background:#eceef3;border:1px solid var(--border);border-radius:8px;padding:2px 12px;font:700 13px ui-monospace,Menlo,monospace;letter-spacing:1px}
+.log-ctry{color:var(--muted);font-size:12px}
+.log-line{margin-bottom:6px}
+.log-svc{color:var(--blue);font-weight:700}
+.log-sep{color:#b6bccb}
+.log-rng{font-size:14px}
+.log-msg{font-size:13px;color:#2b3040;word-break:break-word;line-height:1.55}
+.arrow{color:var(--green);font-weight:900}
+.c-foot{padding:12px 20px;font:12px ui-monospace,Menlo,monospace;color:var(--muted);border-top:1px solid var(--border);background:#fff}
+.empty{padding:30px;text-align:center;color:var(--muted)}
+/* login */
+.lg{min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at 20% 10%,#dbfff0,transparent 40%),radial-gradient(circle at 90% 90%,#dde8ff,transparent 40%),var(--bg)}
+.lg .box{background:#fff;border:1px solid var(--border);border-radius:26px;padding:34px 30px;width:100%;max-width:400px;box-shadow:0 20px 50px rgba(20,22,31,.08)}
+.lg .logo{justify-content:center;padding-bottom:6px}
+.lg p{text-align:center;color:var(--muted);margin:0 0 22px}
+.err{background:#fee2e2;color:#b91c1c;padding:10px 14px;border-radius:12px;margin-bottom:14px;font-size:13px}
+@media(max-width:900px){
+ .sidebar{transform:translateX(-100%)}
+ .sidebar.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.25)}
+ .overlay.open{display:block}
+ .main{margin-left:0}
+ .burger{display:block}
+ .cols{grid-template-columns:1fr}
+ .wrap{padding:16px}
+ .top{padding:12px 16px}
+ .row2{grid-template-columns:1fr}
+ .console{border-radius:22px}
+}
 </style>
-<script>
-function toggleMenu() { document.getElementById('dropdown').classList.toggle('show'); }
-window.onclick = function(event) { if (!event.target.matches('.menu-btn')) { var d = document.getElementById('dropdown'); if (d.classList.contains('show')) d.classList.remove('show'); } }
-</script>
 """
 
-def render_page(title: str, content: str) -> str:
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} — Admin</title>{WEB_CSS}</head><body>
-<div class="topbar">
-  <h1>📊 {esc(BOT_NAME)}</h1>
-  <div class="menu-container">
-    <button class="menu-btn" onclick="toggleMenu()">⋮</button>
-    <div class="dropdown" id="dropdown">
-      <a href="/">🏠 Dashboard</a>
-      <a href="/withdrawals">💳 Withdrawals</a>
-      <a href="/otp-logs">📨 OTP Logs</a>
-      <a href="/services">⚙️ Services & Ranges</a>
-      <a href="/users">👤 Users</a>
-    </div>
-  </div>
-</div>
-<div class="container">{content}</div>
-</body></html>"""
+NAV = [
+    ("/", "▦", "Dashboard", None),
+    ("/console", ">_", "Live Console", "Panel"),
+    ("/broadcast", "✉", "Broadcast", None),
+    ("/withdrawals", "💳", "Withdrawals", "Account"),
+    ("/users", "👤", "Users", None),
+    ("/services", "⚙", "Services & Ranges", None),
+]
 
+def pending_count() -> int:
+    return sum(1 for w in DATA["withdrawals"].values() if w.get("status") == "pending")
+
+def render_page(title: str, content: str, active: str = "/") -> str:
+    nav_html = []
+    pend = pending_count()
+    for href, ic, label, group in NAV:
+        if group:
+            nav_html.append(f"<div class='grp'>{esc(group)}</div>")
+        badge = f"<em>{pend}</em>" if href == "/withdrawals" and pend else ""
+        cls = " class='on'" if href == active else ""
+        nav_html.append(f"<a href='{href}'{cls}><span class='ic'>{ic}</span>{esc(label)}{badge}</a>")
+    nav_html.append("<div class='grp'>Session</div><a href='/logout'><span class='ic'>⎋</span>Logout</a>")
+    initial = esc((BOT_NAME or "M")[:1].upper())
+    return ("<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{esc(title)} — {esc(BOT_NAME)}</title>" + WEB_CSS + "</head><body>"
+            "<div class='overlay' id='ov' onclick='tg()'></div>"
+            f"<aside class='sidebar' id='sb'><div class='logo'><i>{initial}</i><b>{esc(BOT_NAME)}.</b></div>"
+            "<nav class='nav'>" + "".join(nav_html) + "</nav></aside>"
+            "<div class='main'><div class='top'><button class='burger' onclick='tg()'>☰</button>"
+            f"<h1>{esc(title)}</h1><div class='sp'></div><span class='pill'>● Online</span></div>"
+            f"<div class='wrap'>{content}</div></div>"
+            "<script>function tg(){document.getElementById('sb').classList.toggle('open');"
+            "document.getElementById('ov').classList.toggle('open');}</script>"
+            "</body></html>")
+
+def render_login(error: str = "") -> str:
+    initial = esc((BOT_NAME or "M")[:1].upper())
+    err = f"<div class='err'>{esc(error)}</div>" if error else ""
+    return ("<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>Login — {esc(BOT_NAME)}</title>" + WEB_CSS + "</head><body><div class='lg'><div class='box'>"
+            f"<div class='logo'><i>{initial}</i><b>{esc(BOT_NAME)}.</b></div><p>Admin panel login</p>{err}"
+            "<form method='post' action='/login'>"
+            "<div class='fg'><label class='f'>Username</label><input type='text' name='u' autocomplete='username' required autofocus></div>"
+            "<div class='fg'><label class='f'>Password</label><input type='password' name='p' autocomplete='current-password' required></div>"
+            "<button class='btn ok' style='width:100%;padding:13px'>Sign in</button></form></div></div></body></html>")
+
+# ---------- stats / dashboard ----------
 def stats_snapshot() -> dict:
     T_ = DATA["totals"]
     today = time.strftime("%Y-%m-%d", time.gmtime())
     td = DATA["days"].get(today, {"otps": 0, "earned": 0.0})
     users = DATA["users"]
     wds = list(DATA["withdrawals"].values())
+    up = int(time.time() - START_TIME)
     return {
         "total_otps": T_["otps"], "total_earned": T_["earned"], "today_otps": td["otps"], "today_earned": td["earned"],
         "users": len(users), "verified": sum(1 for u in users.values() if u.get("verified")),
@@ -1098,152 +1309,406 @@ def stats_snapshot() -> dict:
         "pending_withdrawals": sum(1 for w in wds if w["status"] == "pending"),
         "pending_amount": round(sum(w["amount"] for w in wds if w["status"] == "pending"), 4),
         "paid_amount": round(sum(w["amount"] for w in wds if w["status"] == "paid"), 4),
-        "uptime": f"{int(time.time() - START_TIME) // 86400}d {int(time.time() - START_TIME) % 86400 // 3600}h {int(time.time() - START_TIME) % 3600 // 60}m"
+        "uptime": f"{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m",
     }
+
+def rank_html(counter: dict, label_fn, top: int = 6) -> str:
+    items = sorted(counter.items(), key=lambda kv: -kv[1])[:top]
+    if not items:
+        return "<p class='muted'>No data yet.</p>"
+    mx = max(v for _, v in items) or 1
+    return "<div class='rank'>" + "".join(
+        f"<div class='row'><div class='t'><span>{esc(label_fn(k))}</span><b>{v}</b></div><div class='b'><i style='width:{v * 100 // mx}%'></i></div></div>"
+        for k, v in items) + "</div>"
 
 def page_dashboard():
     S = stats_snapshot()
-    cards = [("Total OTPs", S["total_otps"]), ("Total Earning", money(S["total_earned"])), ("Today OTPs", S["today_otps"]), ("Today Earning", money(S["today_earned"])), ("Users", S["users"]), ("Verified", S["verified"]), ("Active Numbers", S["active_numbers"]), ("Rate/OTP", money(S["otp_rate"])), ("Pending WDs", f"{S['pending_withdrawals']} ({money(S['pending_amount'])})"), ("Paid Out", money(S["paid_amount"])), ("Uptime", S["uptime"])]
-    cards_html = "".join(f"<div class='card'><div class='k'>{esc(k)}</div><div class='v'>{esc(str(v))}</div></div>" for k, v in cards)
-    
-    return render_page("Dashboard", f"""
-    <h2 style="margin-top:0;">Overview</h2>
-    <div class="grid">{cards_html}</div>
-    """)
+    cards = [("Total OTPs", S["total_otps"], "g"), ("Total Earning", money(S["total_earned"]), "g"),
+             ("Today OTPs", S["today_otps"], ""), ("Today Earning", money(S["today_earned"]), ""),
+             ("Users", S["users"], ""), ("Verified", S["verified"], ""),
+             ("Active Numbers", S["active_numbers"], ""), ("Rate / OTP", money(S["otp_rate"]), ""),
+             ("Pending WDs", f"{S['pending_withdrawals']} ({money(S['pending_amount'])})", ""),
+             ("Paid Out", money(S["paid_amount"]), ""), ("Uptime", S["uptime"], "")]
+    cards_html = "".join(f"<div class='card stat {c}'><div class='k'>{esc(k)}</div><div class='v'>{esc(str(v))}</div></div>" for k, v, c in cards)
 
-def page_withdrawals():
-    items = sorted(DATA["withdrawals"].items(), key=lambda kv: (kv[1]["status"] != "pending", -kv[1].get("created", 0)))[:100]
+    days = []
+    now = time.time()
+    for i in range(6, -1, -1):
+        d = time.strftime("%Y-%m-%d", time.gmtime(now - i * 86400))
+        days.append((d[5:], DATA["days"].get(d, {}).get("otps", 0)))
+    mx = max([v for _, v in days] + [1])
+    bars = "".join(f"<div><b>{v}</b><i style='height:{max(2, v * 130 // mx)}px'></i>{esc(d)}</div>" for d, v in days)
+
+    svc_rank = rank_html(DATA["services"], lambda k: k)
+    cty_rank = rank_html(DATA["countries"], lambda k: f"{flag_of(k)} {k}")
+
+    latest = []
+    for r in DATA.get("recent", [])[-8:][::-1]:
+        latest.append(f"<tr><td class='mono'>{fmt_time(r['t'])}</td><td>{esc(r.get('svc', '-'))}</td><td>{flag_of(r.get('iso', ''))} {esc(r.get('iso', ''))}</td><td>{esc(r.get('user', '-'))}</td></tr>")
+    latest_html = (f"<div class='tablebox'><table><tr><th>Time</th><th>Service</th><th>Country</th><th>User</th></tr>{''.join(latest)}</table></div>"
+                   if latest else "<p class='muted'>No OTPs yet.</p>")
+
+    return render_page("Dashboard", f"""
+    <div class="grid">{cards_html}</div>
+    <div class="cols">
+      <div class="card"><h3>OTPs — last 7 days</h3><div class="bars">{bars}</div></div>
+      <div class="card"><h3>Top services</h3>{svc_rank}</div>
+    </div>
+    <div class="cols">
+      <div><h3>Latest OTPs of your users</h3>{latest_html}</div>
+      <div class="card"><h3>Top countries</h3>{cty_rank}</div>
+    </div>""", "/")
+
+# ---------- live console (all OTPs) ----------
+_LOG_CACHE = {"t": 0.0, "rows": [], "ok": True}
+
+def _to_ms(t) -> int:
+    try:
+        t = int(t)
+    except (TypeError, ValueError):
+        return 0
+    return t * 1000 if t < 10**11 else t
+
+async def live_logs() -> dict:
+    if time.time() - _LOG_CACHE["t"] < 3:
+        return {"rows": _LOG_CACHE["rows"], "ok": _LOG_CACHE["ok"]}
+    res_c, own = await asyncio.gather(call("GET", "console"), fetch_otps())
+    rows, seen = [], set()
+    ok = code_of(res_c) == 200 or own is not None
+
+    def add(ms, sid, rng, sender, message, digits):
+        key = f"{ms}|{message}"
+        if key in seen: return
+        seen.add(key)
+        c = lookup_country(digits)
+        rows.append({"ms": ms, "time": fmt_time(ms / 1000), "sid": str(sid or "SMS"), "range": rng,
+                     "sender": str(sender or ""), "country": c[1] if c else "Unknown",
+                     "message": hide_numbers(str(message or ""))})
+
+    if code_of(res_c) == 200:
+        for h in (res_c.get("data") or {}).get("hits", []):
+            raw = str(h.get("range", "")).upper()
+            digits = re.sub(r"\D", "", raw)
+            shown = raw if "X" in raw else (digits + "XXX" if digits else "N/A")
+            sender = h.get("sender") or h.get("operator") or h.get("carrier") or ""
+            add(_to_ms(h.get("time")), h.get("sid"), shown, sender, h.get("message"), digits)
+    for o in own or []:
+        digits = re.sub(r"\D", "", str(o.get("number", "")))
+        key = detect_service(None, str(o.get("message", "")))
+        sid = DATA.get("manual_services", DEFAULT_SERVICES).get(key, {}).get("name", "SMS") if key else "SMS"
+        add(_to_ms(o.get("time")), sid, (digits[:7] + "XXX") if digits else "N/A", "", o.get("message"), digits)
+
+    rows.sort(key=lambda r: -r["ms"])
+    rows = rows[:PANEL_LOG_MAX]
+    if ok:
+        _LOG_CACHE.update(t=time.time(), rows=rows, ok=True)
+    else:
+        rows = _LOG_CACHE["rows"]
+    return {"rows": rows, "ok": ok}
+
+def page_console():
+    body = """
+    <div class="console">
+      <div class="c-head"><span class="t mono">&gt;_ Live Console</span><span class="live">LIVE</span></div>
+      <div class="c-tools">
+        <input type="text" id="flt" placeholder="Filter logs (sender, service, range)" oninput="draw()">
+        <div class="next">Next update: <b id="cd">5s</b> ⟳</div>
+      </div>
+      <div class="logs" id="logs"><div class="empty">Loading…</div></div>
+      <div class="c-foot">Last Updated: <span id="lu">--:--:--</span><br>Logs: <span id="lc">0</span> (Max 50)</div>
+    </div>
+    <script>
+    var LOGS=[],CD=5,LU='--:--:--';
+    function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e;}
+    function draw(){
+      var q=document.getElementById('flt').value.toLowerCase(),box=document.getElementById('logs'),n=0;
+      box.innerHTML='';
+      LOGS.forEach(function(l){
+        var hay=(l.sender+' '+l.sid+' '+l.range+' '+l.country+' '+l.message).toLowerCase();
+        if(q&&hay.indexOf(q)<0)return;
+        n++;
+        var card=el('div','log'),top=el('div','log-top'),r=el('div','log-r');
+        top.appendChild(el('span','log-time mono',l.time));
+        if(l.sender)r.appendChild(el('span','chip',l.sender));
+        r.appendChild(el('span','log-ctry mono',l.country));
+        top.appendChild(r);card.appendChild(top);
+        var line=el('div','log-line');
+        line.appendChild(el('span','log-svc',l.sid));
+        line.appendChild(el('span','log-sep',' :: '));
+        line.appendChild(el('span','log-rng mono',l.range));
+        card.appendChild(line);
+        var m=el('div','log-msg mono');
+        m.appendChild(el('span','arrow','➜ '));
+        m.appendChild(document.createTextNode(l.message));
+        card.appendChild(m);box.appendChild(card);
+      });
+      if(!n)box.appendChild(el('div','empty','No logs'));
+      document.getElementById('lc').textContent=n;
+      document.getElementById('lu').textContent=LU;
+    }
+    function load(){
+      fetch('/api/logs',{cache:'no-store'}).then(function(r){
+        if(r.status===401){location.href='/login';return null;}
+        return r.json();
+      }).then(function(d){
+        if(!d)return;
+        LOGS=d.rows||[];LU=d.updated||LU;draw();
+      }).catch(function(){});
+    }
+    setInterval(function(){
+      CD--;
+      if(CD<=0){CD=5;load();}
+      document.getElementById('cd').textContent=CD+'s';
+    },1000);
+    load();
+    </script>"""
+    return render_page("Live Console", body, "/console")
+
+# ---------- withdrawals ----------
+def page_withdrawals(status: str = "all"):
+    items = sorted(DATA["withdrawals"].items(), key=lambda kv: (kv[1]["status"] != "pending", -kv[1].get("created", 0)))
+    if status in ("pending", "paid", "rejected"):
+        items = [kv for kv in items if kv[1]["status"] == status]
+    items = items[:150]
     tok = csrf_token()
     rows = []
     for key, w in items:
         who = esc(w.get("name", "-")) + (f" (@{esc(w['username'])})" if w.get("username") else "")
         if w["status"] == "pending":
-            act = (f"<form method='post' action='/wd/{esc(key)}/paid' style='display:inline'><input type='hidden' name='t' value='{tok}'><button class='btn btn-ok'>Paid</button></form> "
-                   f"<form method='post' action='/wd/{esc(key)}/reject' style='display:inline' onsubmit=\"return confirm('Reject?')\"><input type='hidden' name='t' value='{tok}'><button class='btn btn-no'>Reject</button></form>")
+            act = (f"<form method='post' action='/wd/{esc(key)}/paid' style='display:inline'><input type='hidden' name='t' value='{tok}'><button class='btn ok sm'>Paid</button></form> "
+                   f"<form method='post' action='/wd/{esc(key)}/reject' style='display:inline' onsubmit=\"return confirm('Reject this withdrawal?')\"><input type='hidden' name='t' value='{tok}'><button class='btn no sm'>Reject</button></form>")
         else:
             act = "—"
-        badge_cls = f"badge-{w['status']}"
-        rows.append(f"<tr><td>#{w['no']}</td><td>{who}</td><td>{money(w['amount'])}</td><td style='font-family:monospace;'>{esc(w['address'])}</td><td><span class='badge {badge_cls}'>{w['status']}</span></td><td>{time.strftime('%Y-%m-%d %H:%M', time.gmtime(w.get('created', 0)))}</td><td>{act}</td></tr>")
-    
-    table = f"<table><tr><th>No</th><th>User</th><th>Amount</th><th>Wallet</th><th>Status</th><th>Time</th><th>Action</th></tr>{''.join(rows)}</table>" if rows else "<p class='muted'>No withdrawals yet.</p>"
-    return render_page("Withdrawals", f"<h2>💳 Withdrawals</h2>{table}")
+        rows.append(f"<tr><td>#{w['no']}</td><td>{who}</td><td><b>{money(w['amount'])}</b></td><td class='mono' style='font-size:12px;word-break:break-all'>{esc(w['address'])}</td>"
+                    f"<td><span class='badge b-{w['status']}'>{w['status']}</span></td><td>{fmt_time(w.get('created', 0), '%Y-%m-%d %H:%M')}</td><td>{act}</td></tr>")
+    tabs = "".join(f"<a href='/withdrawals?status={s}' class='{'on' if status == s else ''}'>{s.title()}</a>" for s in ("all", "pending", "paid", "rejected"))
+    table = (f"<div class='tablebox'><table><tr><th>No</th><th>User</th><th>Amount</th><th>Wallet</th><th>Status</th><th>Time</th><th>Action</th></tr>{''.join(rows)}</table></div>"
+             if rows else "<div class='card empty'>No withdrawals here.</div>")
+    return render_page("Withdrawals", f"<div class='tabs'>{tabs}</div>{table}", "/withdrawals")
 
-def page_otp_logs():
-    recent = DATA.get("recent", [])[-100:][::-1]
+# ---------- users ----------
+def page_users():
+    top = sorted(DATA["users"].items(), key=lambda kv: -kv[1].get("earned", 0))[:300]
     rows = []
-    for r in recent:
-        svc_name = r.get("svc", "-")
-        sid = r.get("sid", "")
-        prefix = r.get("range", "")
-        msg = r.get("msg", "")
-        code = extract_code(msg)
-        code_html = f"<div class='otp-code'>{esc(code)}</div>" if code else ""
-        
-        rows.append(f"""
-        <div class="otp-msg">
-            <div class="otp-header">
-                <span>{time.strftime('%H:%M:%S', time.gmtime(r['t']))}</span>
-                <span class="otp-badge">{esc(sid) if sid else 'API'}</span>
-            </div>
-            <div class="otp-content">
-                <span class="sid">{esc(svc_name)}</span> :: <span class="range">{esc(prefix) if prefix else 'N/A'}</span>
-            </div>
-            <div style="font-size:12px; color:var(--muted); margin-bottom:8px; word-break:break-all;">
-                ➡ {esc(hide_numbers(msg))}
-            </div>
-            {code_html}
-        </div>""")
-    
-    content = f"<div class='otp-list'>{''.join(rows)}</div>" if rows else "<p class='muted'>No recent OTPs.</p>"
-    return render_page("OTP Logs", f"<h2>📨 OTP Logs (Last 100)</h2>{content}")
+    for uid, u in top:
+        rows.append(f"<tr><td class='mono'>{esc(uid)}</td><td>{esc(u.get('name', '-'))}</td><td>@{esc(u.get('username', '-') or '-')}</td>"
+                    f"<td>{u.get('otps', 0)}</td><td>{money(u.get('earned', 0))}</td><td>{money(balance_of(u))}</td><td>{'✅' if u.get('verified') else '—'}</td></tr>")
+    table = f"<div class='tablebox'><table id='ut'><tr><th>ID</th><th>Name</th><th>Username</th><th>OTPs</th><th>Earned</th><th>Balance</th><th>Verified</th></tr>{''.join(rows)}</table></div>"
+    js = ("<script>function fu(v){v=v.toLowerCase();var r=document.querySelectorAll('#ut tr');"
+          "for(var i=1;i<r.length;i++){r[i].style.display=r[i].textContent.toLowerCase().indexOf(v)<0?'none':'';}}</script>")
+    return render_page("Users", f"<div class='fg' style='max-width:380px'><input type='text' placeholder='Search users…' oninput='fu(this.value)'></div>"
+                                f"<p class='muted'>Total users: {len(DATA['users'])}</p>{table}{js}", "/users")
 
+# ---------- services ----------
 def page_services():
     services = DATA.get("manual_services", DEFAULT_SERVICES)
     tok = csrf_token()
     rows = []
     for key, s in services.items():
-        ranges_str = ", ".join(s.get("ranges", []))
-        rows.append(f"<tr><td><b>{esc(key)}</b></td><td>{esc(s.get('icon', ''))} {esc(s.get('name', ''))}</td><td>{esc(ranges_str)}</td><td><a href='/services/edit/{esc(key)}'>Edit</a></td></tr>")
-    
-    table = f"<table><tr><th>Key</th><th>Name</th><th>Manual Ranges</th><th>Action</th></tr>{''.join(rows)}</table>"
+        ranges_str = ", ".join(s.get("ranges", [])) or "—"
+        rows.append(f"<tr><td><b>{esc(key)}</b></td><td>{esc(s.get('icon', ''))} {esc(s['name'])}</td><td style='max-width:300px;word-break:break-word'>{esc(ranges_str)}</td>"
+                    f"<td>{'All' if s.get('all_countries') else 'Top ' + str(OTHER_COUNTRIES)}</td>"
+                    f"<td><a class='btn sm' href='/services/edit/{esc(key)}'>Edit</a> "
+                    f"<form method='post' action='/services/delete/{esc(key)}' style='display:inline' onsubmit=\"return confirm('Delete this service?')\"><input type='hidden' name='t' value='{tok}'><button class='btn no sm'>Delete</button></form></td></tr>")
+    table = f"<div class='tablebox'><table><tr><th>Key</th><th>Service</th><th>Manual ranges</th><th>Countries</th><th>Action</th></tr>{''.join(rows)}</table></div>"
     content = f"""
-    <h2>⚙️ Manage Services & Ranges</h2>
-    <p style="color:var(--muted)">Add manual ranges here. They will be merged with the provider's ranges. Format: 880170, 447400 (digits only).</p>
+    <p class="muted">Manual ranges are merged with the provider's ranges. Digits only, comma separated (e.g. 880170, 447400).</p>
     {table}
-    <hr style="border-color:var(--border); margin:20px 0;">
-    <h3>Add New Service</h3>
-    <form method="post" action="/services/add" style="display:flex; gap:10px; flex-wrap:wrap;">
+    <div class="card" style="margin-top:20px">
+      <h3>Add new service</h3>
+      <form method="post" action="/services/add">
         <input type="hidden" name="t" value="{tok}">
-        <input type="text" name="key" placeholder="Key (e.g. telegram)" required style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;">
-        <input type="text" name="name" placeholder="Name (e.g. Telegram)" required style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;">
-        <input type="text" name="icon" placeholder="Icon (e.g. ✈️)" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;">
-        <input type="text" name="ranges" placeholder="Ranges (comma separated)" style="padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white; flex:1;">
-        <button type="submit" class="btn btn-ok">Add Service</button>
-    </form>
-    """
-    return render_page("Services", content)
+        <div class="row2">
+          <div class="fg"><label class="f">Key</label><input type="text" name="key" placeholder="telegram" required></div>
+          <div class="fg"><label class="f">Name</label><input type="text" name="name" placeholder="Telegram" required></div>
+        </div>
+        <div class="row2">
+          <div class="fg"><label class="f">Icon</label><input type="text" name="icon" placeholder="✈️"></div>
+          <div class="fg"><label class="f">Ranges</label><input type="text" name="ranges" placeholder="880170, 447400"></div>
+        </div>
+        <div class="chk"><label><input type="checkbox" name="all_countries" value="1"> Show all countries</label></div>
+        <button class="btn ok" type="submit">Add service</button>
+      </form>
+    </div>"""
+    return render_page("Services & Ranges", content, "/services")
 
 def page_service_edit(key):
-    services = DATA.get("manual_services", DEFAULT_SERVICES)
-    s = services.get(key)
-    if not s: return render_page("Error", "<p>Service not found.</p>")
-    
+    s = DATA.get("manual_services", DEFAULT_SERVICES).get(key)
+    if not s:
+        return render_page("Error", "<div class='card'>Service not found.</div>", "/services")
     ranges_str = ", ".join(s.get("ranges", []))
     content = f"""
-    <h2>Edit Service: {esc(s.get('name', key))}</h2>
-    <form method="post" action="/services/edit/{esc(key)}" style="display:flex; flex-direction:column; gap:15px; max-width:400px;">
+    <div class="card" style="max-width:520px">
+      <form method="post" action="/services/edit/{esc(key)}">
         <input type="hidden" name="t" value="{csrf_token()}">
-        <label>Name: <input type="text" name="name" value="{esc(s.get('name', key))}" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;"></label>
-        <label>Icon: <input type="text" name="icon" value="{esc(s.get('icon', ''))}" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;"></label>
-        <label>Manual Ranges (comma separated):<br>
-            <textarea name="ranges" rows="4" style="width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:white;">{esc(ranges_str)}</textarea>
-        </label>
-        <button type="submit" class="btn btn-ok" style="padding:10px;">Save Changes</button>
-    </form>
-    """
-    return render_page("Edit Service", content)
+        <div class="fg"><label class="f">Name</label><input type="text" name="name" value="{esc(s['name'])}"></div>
+        <div class="fg"><label class="f">Icon</label><input type="text" name="icon" value="{esc(s.get('icon', ''))}"></div>
+        <div class="fg"><label class="f">Manual ranges (comma separated)</label><textarea name="ranges" rows="4">{esc(ranges_str)}</textarea></div>
+        <div class="chk"><label><input type="checkbox" name="all_countries" value="1" {'checked' if s.get('all_countries') else ''}> Show all countries</label></div>
+        <button class="btn ok" type="submit">Save changes</button> <a class="btn" href="/services">Cancel</a>
+      </form>
+    </div>"""
+    return render_page(f"Edit {s['name']}", content, "/services")
 
-def page_users():
-    top = sorted(DATA["users"].items(), key=lambda kv: -kv[1].get("earned", 0))[:100]
-    rows = []
-    for uid, u in top:
-        rows.append(f"<tr><td>{esc(u.get('name', '-'))}</td><td>@{esc(u.get('username', '-'))}</td><td>{u.get('otps', 0)}</td><td>{money(u.get('earned', 0))}</td><td>{money(balance_of(u))}</td><td>{'✅' if u.get('verified') else '—'}</td></tr>")
-    table = f"<table><tr><th>Name</th><th>Username</th><th>OTPs</th><th>Earned</th><th>Balance</th><th>Verified</th></tr>{''.join(rows)}</table>"
-    return render_page("Users", f"<h2>👤 Top Users</h2>{table}")
+# ---------- broadcast ----------
+def page_broadcast(flash: str = ""):
+    n_ch = len(broadcast_channels())
+    n_us = len(DATA["users"])
+    jobs = []
+    running = False
+    for j in BROADCASTS[:10]:
+        done = j["sent"] + j["failed"]
+        pct = done * 100 // max(1, j["total"])
+        if j["status"] == "running": running = True
+        jobs.append(f"<tr><td class='mono'>{fmt_time(j['time'], '%m-%d %H:%M:%S')}</td><td>{esc(j['kind'])}</td><td>{esc(j['targets'])}</td>"
+                    f"<td><div class='prog'><i style='width:{pct}%'></i></div></td><td>✅ {j['sent']} · ❌ {j['failed']} / {j['total']}</td>"
+                    f"<td><span class='badge b-{'pending' if j['status'] == 'running' else 'paid'}'>{j['status']}</span></td></tr>")
+    jobs_html = (f"<div class='tablebox'><table><tr><th>Time</th><th>Type</th><th>To</th><th>Progress</th><th>Result</th><th>Status</th></tr>{''.join(jobs)}</table></div>"
+                 if jobs else "<p class='muted'>Nothing sent yet.</p>")
+    refresh = "<script>setTimeout(function(){location.href='/broadcast'},3000)</script>" if running else ""
+    flash_html = f"<div class='card' style='background:#e8fff6;margin-bottom:16px'>{esc(flash)}</div>" if flash else ""
 
-# ----------------------------------------------------------------------
-# Web Routes
-# ----------------------------------------------------------------------
-_CSRF_SECRET = secrets.token_bytes(32)
+    content = f"""
+    {flash_html}
+    <div class="card" style="max-width:760px">
+      <h3>Send a manual post</h3>
+      <p class="muted">Reaches {n_ch} channel(s) and/or {n_us} bot user(s) (their DM with the bot).</p>
+      <form method="post" action="/broadcast/send" enctype="multipart/form-data" onsubmit="return confirm('Send this post now?')">
+        <input type="hidden" name="t" value="{csrf_token()}">
+        <div class="fg"><label class="f">Post type</label>
+          <select name="kind" id="kind" onchange="sw()">
+            <option value="stock">🔔 New Stock Added</option>
+            <option value="photo">🖼 Photo post (image + caption + note)</option>
+            <option value="text">📝 Text post</option>
+          </select></div>
 
+        <div id="g_stock">
+          <div class="row2">
+            <div class="fg"><label class="f">Country</label><input type="text" name="country" placeholder="Kyrgyzstan"></div>
+            <div class="fg"><label class="f">Service</label><input type="text" name="service" placeholder="WhatsApp"></div>
+          </div>
+          <div class="fg"><label class="f">Quantity</label><input type="text" name="qty" placeholder="10000"></div>
+        </div>
+
+        <div id="g_post" style="display:none">
+          <div id="g_photo" class="fg"><label class="f">Image</label><input type="file" name="photo" accept="image/*"></div>
+          <div class="fg"><label class="f">Title (bold first line)</label><input type="text" name="title" placeholder="🇰🇬 Kyrgyzstan WhatsApp working. 100% Fresh Numbers Added 🔥"></div>
+          <div class="fg"><label class="f">Message</label><textarea name="body" rows="3" placeholder="Optional. You may use &lt;b&gt;, &lt;i&gt;, &lt;a href=&quot;...&quot;&gt;"></textarea></div>
+          <div class="fg"><label class="f">Note (shown in a quote block)</label><textarea name="note" rows="3"></textarea></div>
+          <div class="chk">
+            <label><input type="checkbox" name="bot_btn" value="1" checked> 🤖 Bot Link button</label>
+            <label><input type="checkbox" name="chan_btn" value="1"> 📢 Channel button</label>
+          </div>
+        </div>
+
+        <div class="fg"><label class="f">Extra link buttons (one per line: Label | https://link)</label>
+          <textarea name="buttons" rows="2" placeholder="Nexus Number | https://t.me/example"></textarea></div>
+
+        <label class="f">Send to</label>
+        <div class="chk">
+          <label><input type="checkbox" name="to_ch" value="1" checked> 📢 All channels ({n_ch})</label>
+          <label><input type="checkbox" name="to_users" value="1" checked> 👥 All bot users ({n_us})</label>
+          <label><input type="checkbox" name="to_test" value="1"> 🧪 Only me (test)</label>
+        </div>
+        <button class="btn ok" type="submit" style="padding:12px 24px">🚀 Send now</button>
+      </form>
+    </div>
+    <h3 style="margin-top:26px">Recent sends</h3>{jobs_html}
+    <script>
+    function sw(){{var k=document.getElementById('kind').value;
+      document.getElementById('g_stock').style.display=k==='stock'?'block':'none';
+      document.getElementById('g_post').style.display=k==='stock'?'none':'block';
+      document.getElementById('g_photo').style.display=k==='photo'?'block':'none';}}
+    sw();
+    </script>{refresh}"""
+    return render_page("Broadcast", content, "/broadcast")
+
+# ---------- auth / csrf ----------
 def csrf_token() -> str:
-    return hmac.new(_CSRF_SECRET, ADMIN_PASS.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(ADMIN_PASS.encode(), b"wd-csrf", hashlib.sha256).hexdigest()[:32]
+
+def make_session() -> str:
+    exp = int(time.time()) + SESSION_TTL
+    sig = hmac.new(ADMIN_PASS.encode(), f"sess|{ADMIN_USER}|{exp}".encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+def valid_session(val: str) -> bool:
+    try:
+        exp_s, sig = val.split(".", 1)
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    if exp < time.time():
+        return False
+    good = hmac.new(ADMIN_PASS.encode(), f"sess|{ADMIN_USER}|{exp}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, good)
+
+LOGIN_FAILS: dict[str, list] = {}
+
+def _client_ip(request) -> str:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() if fwd else (request.remote or "?")
 
 @web.middleware
 async def auth_mw(request, handler):
     if request.path == "/health": return await handler(request)
     if not ADMIN_PASS: return web.Response(status=503, text="Admin panel disabled: set ADMIN_PASS.")
-    user = pw = ""
-    hdr = request.headers.get("Authorization", "")
-    if hdr.startswith("Basic "):
-        try: user, _, pw = base64.b64decode(hdr[6:]).decode("utf-8").partition(":")
-        except Exception: pass
-    if not (hmac.compare_digest(user.encode(), ADMIN_USER.encode()) and hmac.compare_digest(pw.encode(), ADMIN_PASS.encode())):
-        return web.Response(status=401, text="Unauthorized", headers={"WWW-Authenticate": 'Basic realm="Admin"'})
-    return await handler(request)
+    if request.path == "/login": return await handler(request)
+    if valid_session(request.cookies.get(COOKIE, "")): return await handler(request)
+    if request.path.startswith("/api/"):
+        return web.json_response({"error": "auth"}, status=401)
+    raise web.HTTPFound("/login")
 
-async def web_dashboard(request): return web.Response(text=page_dashboard(), content_type="text/html")
-async def web_withdrawals(request): return web.Response(text=page_withdrawals(), content_type="text/html")
-async def web_otp_logs(request): return web.Response(text=page_otp_logs(), content_type="text/html")
-async def web_users(request): return web.Response(text=page_users(), content_type="text/html")
-async def web_services(request): return web.Response(text=page_services(), content_type="text/html")
-async def web_service_edit(request): return web.Response(text=page_service_edit(request.match_info["key"]), content_type="text/html")
+def _ok_token(form) -> bool:
+    return hmac.compare_digest(str(form.get("t", "")), csrf_token())
+
+# ---------- handlers ----------
+def _html(text): return web.Response(text=text, content_type="text/html")
+
+async def web_login_page(request):
+    if valid_session(request.cookies.get(COOKIE, "")): raise web.HTTPFound("/")
+    return _html(render_login())
+
+async def web_login_post(request):
+    ip = _client_ip(request)
+    now = time.time()
+    fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < 300]
+    LOGIN_FAILS[ip] = fails
+    if len(fails) >= 5:
+        return _html(render_login("Too many attempts. Try again in a few minutes."))
+    form = await request.post()
+    u, p = str(form.get("u", "")), str(form.get("p", ""))
+    if hmac.compare_digest(u.encode(), ADMIN_USER.encode()) and hmac.compare_digest(p.encode(), ADMIN_PASS.encode()):
+        LOGIN_FAILS.pop(ip, None)
+        resp = web.HTTPFound("/")
+        secure = request.secure or request.headers.get("X-Forwarded-Proto", "") == "https"
+        resp.set_cookie(COOKIE, make_session(), max_age=SESSION_TTL, httponly=True, samesite="Lax", secure=secure)
+        raise resp
+    fails.append(now)
+    return _html(render_login("Wrong username or password."))
+
+async def web_logout(request):
+    resp = web.HTTPFound("/login")
+    resp.del_cookie(COOKIE)
+    raise resp
+
+async def web_dashboard(request): return _html(page_dashboard())
+async def web_console(request): return _html(page_console())
+async def web_withdrawals(request): return _html(page_withdrawals(request.query.get("status", "all")))
+async def web_users(request): return _html(page_users())
+async def web_services(request): return _html(page_services())
+async def web_service_edit(request): return _html(page_service_edit(request.match_info["key"]))
+async def web_broadcast(request): return _html(page_broadcast(request.query.get("m", "")))
 async def web_health(request): return web.Response(text="ok")
+
+async def web_api_logs(request):
+    data = await live_logs()
+    return web.json_response({"rows": data["rows"], "ok": data["ok"], "updated": fmt_time(time.time())})
 
 async def web_wd_action(request):
     key, action = request.match_info["key"], request.match_info["action"]
     form = await request.post()
-    if not hmac.compare_digest(str(form.get("t", "")), csrf_token()):
+    if not _ok_token(form):
         return web.Response(status=403, text="Bad token")
     w = DATA["withdrawals"].get(key)
     if w and w["status"] == "pending" and action in ("paid", "reject"):
@@ -1263,18 +1728,18 @@ async def web_wd_action(request):
         except Exception: pass
     raise web.HTTPSeeOther("/withdrawals")
 
+def _split_ranges(raw: str) -> list:
+    return [re.sub(r"\D", "", r) for r in str(raw).split(",") if re.sub(r"\D", "", r)]
+
 async def web_service_add(request):
     form = await request.post()
-    if not hmac.compare_digest(str(form.get("t", "")), csrf_token()):
-        return web.Response(status=403, text="Bad token")
-    key = form.get("key", "").strip().lower()
-    name = form.get("name", "").strip()
-    icon = form.get("icon", "📩").strip() or "📩"
-    ranges = [r.strip() for r in form.get("ranges", "").split(",") if r.strip()]
-    valid_ranges = len(ranges) <= 200 and all(re.fullmatch(r"\d{1,8}", r) for r in ranges)
-    if (key and re.fullmatch(r"[a-z0-9_-]{1,40}", key) and name
-            and len(name) <= 80 and len(icon) <= 16 and valid_ranges):
-        DATA["manual_services"][key] = {"name": name, "icon": icon, "style": "primary", "emoji_id": "", "all_countries": False, "ranges": ranges}
+    if not _ok_token(form): return web.Response(status=403, text="Bad token")
+    key = re.sub(r"[^a-z0-9_]", "", str(form.get("key", "")).strip().lower())
+    name = str(form.get("name", "")).strip()
+    icon = str(form.get("icon", "")).strip() or "📩"
+    if key and name:
+        DATA["manual_services"][key] = {"name": name, "icon": icon, "style": "primary", "emoji_id": "",
+                                        "all_countries": bool(form.get("all_countries")), "ranges": _split_ranges(form.get("ranges", ""))}
         mark_dirty()
         await save_data()
     raise web.HTTPSeeOther("/services")
@@ -1282,31 +1747,89 @@ async def web_service_add(request):
 async def web_service_edit_action(request):
     key = request.match_info["key"]
     form = await request.post()
-    if not hmac.compare_digest(str(form.get("t", "")), csrf_token()):
-        return web.Response(status=403, text="Bad token")
+    if not _ok_token(form): return web.Response(status=403, text="Bad token")
     s = DATA["manual_services"].get(key)
     if s:
-        new_name = form.get("name", s.get("name", "")).strip()
-        new_icon = form.get("icon", s.get("icon", "")).strip()
-        new_ranges = [r.strip() for r in form.get("ranges", "").split(",") if r.strip()]
-        valid_ranges = len(new_ranges) <= 200 and all(re.fullmatch(r"\d{1,8}", r) for r in new_ranges)
-        if new_name and len(new_name) <= 80 and len(new_icon) <= 16 and valid_ranges:
-            s["name"], s["icon"], s["ranges"] = new_name, new_icon, new_ranges
-            mark_dirty()
-            await save_data()
+        s["name"] = str(form.get("name", s["name"])).strip() or s["name"]
+        s["icon"] = str(form.get("icon", s.get("icon", ""))).strip() or "📩"
+        s["all_countries"] = bool(form.get("all_countries"))
+        s["ranges"] = _split_ranges(form.get("ranges", ""))
+        mark_dirty()
+        await save_data()
     raise web.HTTPSeeOther("/services")
 
+async def web_service_delete(request):
+    key = request.match_info["key"]
+    form = await request.post()
+    if not _ok_token(form): return web.Response(status=403, text="Bad token")
+    if key in DATA["manual_services"] and len(DATA["manual_services"]) > 1:
+        del DATA["manual_services"][key]
+        mark_dirty()
+        await save_data()
+    raise web.HTTPSeeOther("/services")
+
+async def web_broadcast_send(request):
+    form = await request.post()
+    if not _ok_token(form): return web.Response(status=403, text="Bad token")
+    bot = request.app["bot"]
+
+    photo = None
+    f = form.get("photo")
+    if f is not None and getattr(f, "filename", "") and hasattr(f, "file"):
+        photo = f.file.read()
+        if not photo: photo = None
+    kind = str(form.get("kind", "text"))
+    fields = {k: str(form.get(k, "")) for k in ("kind", "title", "body", "note", "country", "service", "qty", "buttons")}
+    fields["bot_btn"] = bool(form.get("bot_btn"))
+    fields["chan_btn"] = bool(form.get("chan_btn"))
+
+    if kind == "photo" and not photo:
+        raise web.HTTPSeeOther("/broadcast?m=" + "Please choose an image for a photo post.".replace(" ", "+"))
+    post = build_broadcast(fields, photo)
+    if not post["text"].strip() and not post["photo"]:
+        raise web.HTTPSeeOther("/broadcast?m=" + "Post+is+empty.")
+
+    chats, labels = [], []
+    if form.get("to_test"):
+        if ADMIN_CHAT_ID:
+            chats.append(ADMIN_CHAT_ID)
+            labels.append("me")
+    else:
+        if form.get("to_ch"):
+            chats += broadcast_channels()
+            labels.append("channels")
+        if form.get("to_users"):
+            for uid in DATA["users"]:
+                try: chats.append(int(uid))
+                except ValueError: pass
+            labels.append("users")
+    if not chats:
+        raise web.HTTPSeeOther("/broadcast?m=" + "No+target+selected+(for+test+set+ADMIN_CHAT_ID).")
+
+    job = {"time": time.time(), "kind": kind, "targets": "+".join(labels), "total": len(chats), "sent": 0, "failed": 0, "status": "running"}
+    BROADCASTS.insert(0, job)
+    del BROADCASTS[20:]
+    asyncio.create_task(run_broadcast(bot, post, chats, job))
+    raise web.HTTPSeeOther("/broadcast?m=Sending+started.")
+
 def make_web_app(bot=None) -> web.Application:
-    app = web.Application(middlewares=[auth_mw])
+    app = web.Application(middlewares=[auth_mw], client_max_size=12 * 1024 * 1024)
     app["bot"] = bot
+    app.router.add_get("/login", web_login_page)
+    app.router.add_post("/login", web_login_post)
+    app.router.add_get("/logout", web_logout)
     app.router.add_get("/", web_dashboard)
+    app.router.add_get("/console", web_console)
+    app.router.add_get("/api/logs", web_api_logs)
     app.router.add_get("/withdrawals", web_withdrawals)
-    app.router.add_get("/otp-logs", web_otp_logs)
     app.router.add_get("/users", web_users)
     app.router.add_get("/services", web_services)
     app.router.add_get("/services/edit/{key}", web_service_edit)
     app.router.add_post("/services/add", web_service_add)
     app.router.add_post("/services/edit/{key}", web_service_edit_action)
+    app.router.add_post("/services/delete/{key}", web_service_delete)
+    app.router.add_get("/broadcast", web_broadcast)
+    app.router.add_post("/broadcast/send", web_broadcast_send)
     app.router.add_get("/health", web_health)
     app.router.add_post("/wd/{key}/{action}", web_wd_action)
     return app
